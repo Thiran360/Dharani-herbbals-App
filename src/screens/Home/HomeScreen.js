@@ -107,28 +107,34 @@ export const HomeScreen = () => {
         api.getProducts(),
       ]);
 
+      const prodMap = new Map();
+      if (prods.status === 'fulfilled' && Array.isArray(prods.value)) {
+        prods.value.forEach(p => { if (p?.id) prodMap.set(p.id, p); });
+        setFeaturedProducts(prods.value.slice(0, 10));
+      }
+
       if (cats.status === 'fulfilled' && Array.isArray(cats.value)) {
         setCategories(cats.value);
       }
 
       if (loved.status === 'fulfilled' && Array.isArray(loved.value) && loved.value.length > 0) {
-        setMostLoved(loved.value);
-      }
-
-      if (prods.status === 'fulfilled' && Array.isArray(prods.value)) {
-        setFeaturedProducts(prods.value.slice(0, 10));
-        if (loved.status !== 'fulfilled' || loved.value.length === 0) {
-          setMostLoved(prods.value.slice(0, 8));
-        }
+        // Fully enrich most loved products with reseller_price, retailer_price, distributor_price from full product catalog
+        const enrichedLoved = loved.value.map(item => {
+          const match = prodMap.get(item.id);
+          return match ? { ...item, ...match } : item;
+        });
+        setMostLoved(enrichedLoved);
+      } else if (prods.status === 'fulfilled' && Array.isArray(prods.value)) {
+        setMostLoved(prods.value.slice(0, 8));
       }
 
       // Prefetch images for top visible products on Home screen
       const lovedArr = loved.status === 'fulfilled' && Array.isArray(loved.value) ? loved.value : [];
       const prodsArr = prods.status === 'fulfilled' && Array.isArray(prods.value) ? prods.value : [];
       prefetchImages([
-        ...lovedArr.slice(0, 6).map(p => p.image),
-        ...prodsArr.slice(0, 6).map(p => p.image),
-      ], 12);
+        ...lovedArr.map(p => p.image),
+        ...prodsArr.map(p => p.image),
+      ], 30);
     } catch (e) {
       console.warn('Failed to load home data:', e);
     } finally {
@@ -144,6 +150,7 @@ export const HomeScreen = () => {
         setFeaturedProducts(cached.slice(0, 10));
         setMostLoved(cached.slice(0, 8));
         setIsLoading(false);
+        prefetchImages(cached.slice(0, 16).map(p => p.image), 16);
       }
     });
 

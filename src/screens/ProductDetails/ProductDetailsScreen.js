@@ -22,6 +22,7 @@ import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
 import { formatProductSize, isArppuShampoo, isAloeVeraShampoo, isKadalaiMittai } from '../../utils/formatters';
+import { getPricingDetails, getEffectivePrice } from '../../utils/pricing';
 import {
   getLocalizedProductName,
   getLocalizedProductDescription,
@@ -109,29 +110,14 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
     }
   }, [galleryImages]);
 
-  const isArppu = isArppuShampoo(product);
-  const isAloeVera = isAloeVeraShampoo(product);
-
-  const rawPrice = selectedVariation?.price || selectedVariation?.customer_price || product.price;
-  let price = typeof rawPrice === 'string'
-    ? parseFloat(rawPrice.replace(/[^\d.]/g, ''))
-    : parseFloat(rawPrice) || 0;
-
-  const rawMrp = selectedVariation?.mrp || product.mrp || product.originalPrice || price;
-  let mrp = typeof rawMrp === 'string'
-    ? parseFloat(rawMrp.replace(/[^\d.]/g, ''))
-    : parseFloat(rawMrp) || price;
-
-  // Requirements 3 & 4: Sell at ₹65 only, no discount badge or crossed-out old price
-  if (isArppu || isAloeVera) {
-    price = 65;
-    mrp = 65;
-  }
-
-  const hasDiscount = mrp > price;
-  const discountPercent = hasDiscount
-    ? Math.round(((mrp - price) / mrp) * 100)
-    : 0;
+  // Centralized Role-Based Pricing (Reseller, Retailer, Distributor, Customer)
+  const currentItem = selectedVariation ? { ...product, ...selectedVariation } : product;
+  const pricing = getPricingDetails(currentItem, user, language);
+  const price = pricing.price;
+  const mrp = pricing.mrp;
+  const hasDiscount = pricing.hasDiscount;
+  const discountPercent = pricing.discountPercent;
+  const roleLabel = pricing.roleLabel;
 
   const handleSelectImage = idx => {
     Animated.sequence([
@@ -167,7 +153,11 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
   };
 
   const handleAddToCart = () => {
-    addToCart(product, quantity, selectedVariation);
+    addToCart(
+      { ...product, price },
+      quantity,
+      selectedVariation ? { ...selectedVariation, price } : null
+    );
     setAddedToast(true);
     setTimeout(() => setAddedToast(false), 2400);
   };
@@ -177,14 +167,18 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
       navigation.navigate('LoginScreen', {
         pendingAction: {
           type: 'BUY_NOW',
-          product,
+          product: { ...product, price },
           quantity,
-          variation: selectedVariation,
+          variation: selectedVariation ? { ...selectedVariation, price } : null,
         },
       });
       return;
     }
-    addToCart(product, quantity, selectedVariation);
+    addToCart(
+      { ...product, price },
+      quantity,
+      selectedVariation ? { ...selectedVariation, price } : null
+    );
     navigation.navigate('CheckoutScreen');
   };
 
@@ -227,6 +221,7 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
               source={getOptimizedImageSource(currentImageUri)}
               style={[styles.mainImage, { opacity: imageOpacity }]}
               resizeMode="contain"
+              fadeDuration={0}
               defaultSource={require('../../assets/logo.png')}
             />
 
@@ -283,6 +278,7 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
                     source={getOptimizedImageSource(img)}
                     style={styles.thumbImage}
                     resizeMode="contain"
+                    fadeDuration={0}
                     defaultSource={require('../../assets/logo.png')}
                   />
                 </TouchableOpacity>
@@ -330,6 +326,11 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
                     </Text>
                   </View>
                 ) : null}
+                {roleLabel ? (
+                  <View style={styles.rolePriceBadge}>
+                    <Text style={styles.rolePriceBadgeText}>★ {roleLabel}</Text>
+                  </View>
+                ) : null}
               </View>
             );
           })()}
@@ -347,11 +348,12 @@ export const ProductDetailsScreen = ({ route, navigation }) => {
                 {variations.map((v, i) => {
                   const isSelected = selectedVariation?.id === v.id;
                   const formattedVarSize = formatProductSize(v);
+                  const varPrice = getEffectivePrice({ ...product, ...v }, user);
                   const label = formattedVarSize ||
                     v.variation_name?.trim() ||
                     v.name?.trim() ||
                     v.size?.trim() ||
-                    (v.price ? `₹${parseFloat(v.price).toFixed(0)}` : `Variant ${i + 1}`);
+                    (varPrice > 0 ? `₹${varPrice.toFixed(0)}` : `Variant ${i + 1}`);
 
                   return (
                     <TouchableOpacity
@@ -740,6 +742,19 @@ const styles = StyleSheet.create({
   savingsText: {
     fontSize: 11.5,
     color: '#D9534F',
+    fontWeight: '800',
+  },
+  rolePriceBadge: {
+    backgroundColor: '#ECFDF5',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.xs,
+    borderWidth: 0.8,
+    borderColor: '#10B981',
+  },
+  rolePriceBadgeText: {
+    fontSize: 11,
+    color: '#065F46',
     fontWeight: '800',
   },
   taxInclusive: {

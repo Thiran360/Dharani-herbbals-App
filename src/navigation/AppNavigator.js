@@ -78,20 +78,20 @@ const BottomTabNavigator = () => {
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: '#FFFFFF',
-        tabBarInactiveTintColor: 'rgba(255, 255, 255, 0.62)',
+        tabBarActiveTintColor: '#1B4D3E',
+        tabBarInactiveTintColor: '#64748B',
         tabBarStyle: {
-          backgroundColor: '#0D382B',
+          backgroundColor: '#FFFFFF',
           borderTopWidth: 1,
-          borderTopColor: 'rgba(255, 255, 255, 0.12)',
-          height: 58 + bottomInset,
+          borderTopColor: 'rgba(0, 0, 0, 0.07)',
+          height: 60 + bottomInset,
           paddingBottom: bottomInset,
-          paddingTop: 5,
-          elevation: 12,
+          paddingTop: 6,
+          elevation: 10,
           ...SHADOWS.medium,
         },
         tabBarLabelStyle: {
-          fontSize: 10.5,
+          fontSize: 11,
           fontWeight: '700',
           letterSpacing: 0.1,
           marginTop: 2,
@@ -239,13 +239,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   tabIconWrapperFocused: {
-    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    backgroundColor: 'rgba(27, 77, 62, 0.10)',
   },
   cartBadge: {
     position: 'absolute',
     top: -5,
     right: -10,
-    backgroundColor: '#E53E3E',
+    backgroundColor: '#DC2626',
     minWidth: 17,
     height: 17,
     borderRadius: 8.5,
@@ -253,7 +253,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 3,
     borderWidth: 1.5,
-    borderColor: '#0D382B',
+    borderColor: '#FFFFFF',
   },
   cartBadgeText: {
     color: '#FFFFFF',

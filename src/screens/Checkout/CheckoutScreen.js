@@ -27,6 +27,7 @@ import { useCart } from '../../context/CartContext';
 import { useAuth } from '../../context/AuthContext';
 import { useLanguage } from '../../context/LanguageContext';
 import api from '../../services/api';
+import storage from '../../services/storage';
 import locationService from '../../services/locationService';
 
 const DEFAULT_INDIAN_STATES = [
@@ -59,13 +60,45 @@ export const CheckoutScreen = ({ navigation }) => {
     isGuest,
     isDistributor,
     isReseller,
+    isRetailer,
+    isCreditAccount: isCreditAccountAuth,
     isDistributorOrReseller,
     creditsEnabled,
     availableCredit,
+    creditLimit,
+    usedBalance,
     refreshUserProfile,
+    setUser,
   } = useAuth();
   const { isTamil, t } = useLanguage();
   const insets = useSafeAreaInsets();
+
+  // Comprehensive role inspection:
+  const userRoleStr = String(
+    user?.userType ||
+    user?.role ||
+    user?.user_type ||
+    user?.customer_type ||
+    user?.type ||
+    user?.category ||
+    user?.account_type ||
+    ''
+  ).toLowerCase().trim();
+
+  const isResellerAccount = isReseller || userRoleStr.includes('reseller') || user?.is_reseller === true;
+  const isRetailerAccount = isRetailer || userRoleStr.includes('retailer') || user?.is_retailer === true;
+  const isDistributorAccount = isDistributor || userRoleStr.includes('distributor') || user?.is_distributor === true;
+  const isStaffAccount = userRoleStr === 'staff' || userRoleStr.includes('staff') || user?.is_staff === true;
+  const isB2BAccount = userRoleStr.includes('b2b') || userRoleStr.includes('wholesale') || userRoleStr.includes('dealer') || user?.is_b2b === true;
+  const hasCredits = (parseFloat(user?.creditLimit ?? user?.credit_limit ?? 0) > 0) || (parseFloat(availableCredit ?? user?.available_credit ?? user?.availableCredit ?? 0) > 0);
+
+  // STRICT B2B CREDIT ACCOUNT: Reseller, Retailer, Distributor, B2B, or Credit Facility enabled
+  const isCreditAccount = isCreditAccountAuth || isDistributorOrReseller || isResellerAccount || isRetailerAccount || isDistributorAccount || isB2BAccount || hasCredits;
+  const isFreeShippingAccount = isCreditAccount || isStaffAccount;
+
+  // Resellers, Retailers, Distributors, Staff & Credit Accounts get 100% FREE SHIPPING for all locations
+  const effectiveDeliveryCharge = isFreeShippingAccount ? 0 : deliveryCharge;
+  const effectiveGrandTotal = isFreeShippingAccount ? subtotal : grandTotal;
 
   useEffect(() => {
     if (!isAuthenticated || isGuest || !user?.id) {
@@ -120,10 +153,13 @@ export const CheckoutScreen = ({ navigation }) => {
   const [activeOrderId, setActiveOrderId] = useState(null);
   const [isVerifying, setIsVerifying] = useState(false);
 
-  // Refresh dynamic shipping rates on mount
+  // Refresh dynamic shipping rates and live user credit on mount
   useEffect(() => {
     if (loadShippingRates) {
       loadShippingRates();
+    }
+    if ((user?.id || user?.mobile) && refreshUserProfile) {
+      refreshUserProfile(user.id, user.mobile || user.phone_number);
     }
   }, []);
 
@@ -236,7 +272,7 @@ export const CheckoutScreen = ({ navigation }) => {
 
         navigation.replace('OrderSuccessScreen', {
           orderId: result.orderId || targetOrderId || `DH-${Date.now().toString().slice(-6)}`,
-          totalAmount: result.totalAmount || grandTotal,
+          totalAmount: result.totalAmount || effectiveGrandTotal,
           paymentMethod: 'PayGlocal Gateway (Verified)',
           shippingAddress: fullShippingAddress,
           itemCount: cartItems.length,
@@ -445,7 +481,7 @@ export const CheckoutScreen = ({ navigation }) => {
       return;
     }
 
-    if (!isAddressSaved) {
+    if (!isCreditAccount && !isAddressSaved) {
       Alert.alert(
         isTamil ? 'முகவரியை சேமிக்கவும்' : 'Save Address First',
         isTamil
@@ -462,25 +498,43 @@ export const CheckoutScreen = ({ navigation }) => {
 
     let finalAddressId = selectedAddressId;
     try {
-      const savedAddrRes = await api.addAddress({
-        userId: user.id,
-        user_id: user.id,
-        fullName: name,
-        full_name: name,
-        phone: mobile,
-        mobile,
-        address: streetAddress,
-        city,
-        state,
-        pincode,
-      });
-      if (savedAddrRes?.id || savedAddrRes?.address_id) {
-        finalAddressId = savedAddrRes.id || savedAddrRes.address_id;
-        setSelectedAddressId(finalAddressId);
+      if (!finalAddressId || !isAddressSaved) {
+        const savedAddrRes = await api.addAddress({
+          userId: user.id,
+          user_id: user.id,
+          fullName: name,
+          full_name: name,
+          phone: mobile,
+          mobile,
+          address: streetAddress,
+          city,
+          state,
+          pincode,
+          is_default: isFreeShippingAccount ? true : false,
+        });
+        if (savedAddrRes?.id || savedAddrRes?.address_id) {
+          finalAddressId = savedAddrRes.id || savedAddrRes.address_id;
+          setSelectedAddressId(finalAddressId);
+        }
+      } else if (isFreeShippingAccount && finalAddressId) {
+        await api.updateAddress({
+          address_id: finalAddressId,
+          is_default: true,
+        }).catch(() => {});
       }
     } catch (addrErr) {
       console.warn('Address sync notice:', addrErr.message);
     }
+    setIsAddressSaved(true);
+
+    const productTotal = Number(subtotal.toFixed(2));
+    const priceCategory = isResellerAccount
+      ? 'reseller_price'
+      : isRetailerAccount
+      ? 'retailer_price'
+      : isDistributorAccount
+      ? 'distributor_price'
+      : 'customer_price';
 
     const orderPayload = {
       user_id: user.id,
@@ -490,20 +544,21 @@ export const CheckoutScreen = ({ navigation }) => {
       state: state,
       pincode: pincode,
       phone: mobile,
-      customer_type: user?.role || 'customer',
-      category: user?.role || 'customer',
-      role: user?.role || 'customer',
-      total_amount: grandTotal,
-      amount: grandTotal,
-      delivery_charge: deliveryCharge,
-      shipping_charge: deliveryCharge,
-      payment_method: paymentMethod,
+      customer_type: user?.role || userRoleStr || 'customer',
+      category: user?.role || userRoleStr || 'customer',
+      role: user?.role || userRoleStr || 'customer',
+      total_amount: isFreeShippingAccount ? productTotal : effectiveGrandTotal,
+      amount: isFreeShippingAccount ? productTotal : effectiveGrandTotal,
+      delivery_charge: effectiveDeliveryCharge,
+      shipping_charge: effectiveDeliveryCharge,
+      shipping_charges: effectiveDeliveryCharge,
+      payment_method: isCreditAccount ? 'credit' : paymentMethod,
       name,
       email: email || 'customer@dharaniherbbals.in',
       items: cartItems.map(item => ({
         product_id: item.id,
         quantity: item.quantity,
-        price: item.price,
+        price: Number(parseFloat(item.price || 0).toFixed(2)),
         variation_id: item.variation_id || null,
       })),
       cart_items: cartItems.map(item => ({
@@ -511,104 +566,150 @@ export const CheckoutScreen = ({ navigation }) => {
         product_id: item.id,
         name: item.name,
         quantity: item.quantity,
-        price: item.price,
+        price: Number(parseFloat(item.price || 0).toFixed(2)),
         variation_id: item.variation_id || null,
       })),
     };
 
-    // Distributor & Reseller Credit Check (Exclusive flow - no payment gateway)
-    if (isDistributorOrReseller) {
-      if (!creditsEnabled) {
-        Alert.alert(
-          isTamil ? 'கிரெடிட் வசதி முடக்கப்பட்டுள்ளது' : 'Credit Facility Disabled',
-          isTamil
-            ? 'உங்கள் கணக்கில் கிரெடிட் வசதி செயல்படுத்தப்படவில்லை. தயவுசெய்து தர்ணி ஹெர்பல்ஸ் நிர்வாகியைத் தொடர்பு கொள்ளவும்.'
-            : 'Credit payment is disabled for your distributor/reseller account. Please contact admin to activate.'
-        );
-        setIsSubmitting(false);
-        return;
-      }
+    if (isCreditAccount) {
+      // Resellers, Retailers & Distributors ONLY use credits. Free delivery for all locations!
+      // Only product prices are summed and deducted from credits (zero shipping added).
+      const rawAvVal = availableCredit ?? user?.available_credit ?? user?.availableCredit;
+      const currentCredit = Math.max(0, parseFloat(rawAvVal ?? 0) || 0);
 
-      if (availableCredit < grandTotal) {
+      if (currentCredit < productTotal) {
         Alert.alert(
-          isTamil ? 'போதிய கிரெடிட் இருப்பு இல்லை' : 'Insufficient Credit',
+          isTamil ? 'போதிய கிரெடிட் வரம்பு இல்லை' : 'You are not available for your credit',
           isTamil
-            ? `ஆர்டர் தொகை உங்கள் கிரெடிட் வரம்பை விட அதிகமாக உள்ளது!\n\n• அனுமதிக்கப்பட்ட கிரெடிட்: ₹${availableCredit.toFixed(0)}\n• ஆர்டர் தொகை: ₹${grandTotal.toFixed(0)}\n\nதயவுசெய்து பொருட்களைக் குறைக்கவும் அல்லது நிர்வாகியிடம் கிரெடிட் வரம்பை அதிகரிக்கவும்.`
-            : `Order total exceeds your available credit!\n\n• Available Credit: ₹${availableCredit.toFixed(0)}\n• Order Total: ₹${grandTotal.toFixed(0)}\n\nPlease reduce items or contact admin.`
+            ? `You are not available for your credit!\n\n• அனுமதிக்கப்பட்ட கிரெடிட் லிமிட்: ₹${currentCredit.toFixed(0)}\n• ஆர்டர் தொகை: ₹${productTotal.toFixed(0)}\n\nதயவுசெய்து பொருட்களைக் குறைக்கவும் அல்லது கிரெடிட் லிமிட்டை அதிகரிக்கவும்.`
+            : `You are not available for your credit!\n\n• Available Credit Limit: ₹${currentCredit.toFixed(0)}\n• Order Total: ₹${productTotal.toFixed(0)}\n\nPlease reduce items or contact admin to increase credit limit.`
         );
         setIsSubmitting(false);
         return;
       }
 
       try {
-        const creditPayload = {
-          ...orderPayload,
+        // Use /orders/ endpoint with explicit product_amount, shipping_charges: 0, total_amount: productTotal
+        // so Reseller/Retailer orders NEVER get shipping added on the backend and credits deduct ONLY product total.
+        const b2bOrderPayload = {
+          customer_id: user.id,
+          product_amount: productTotal,
+          shipping_charges: 0,
+          total_amount: productTotal,
           payment_method: 'credit',
-          payment_status: 'paid',
-          use_credit: true,
+          price_category: priceCategory,
+          mode_of_communication: 'Mobile App',
+          remarks: `Delivery Address: ${fullShippingAddress}`,
+          items: cartItems.map(item => ({
+            product_id: item.id,
+            quantity: item.quantity,
+            price: Number(parseFloat(item.price || 0).toFixed(2)),
+            variation_id: item.variation_id || null,
+          })),
         };
-        let createdOrder = null;
+
+        const createdOrder = await api.createB2BOrder(b2bOrderPayload);
+        if (!createdOrder || (!createdOrder.success && !createdOrder.order_id && !createdOrder.id)) {
+          throw new Error(createdOrder?.message || 'Unable to place credit order. Please try again.');
+        }
+
+        // Clear backend cart as well as local cart
+        await api.clearCart(user.id).catch(() => {});
+
+        // Deduct ONLY product total (zero shipping) from available credit and persist locally
+        const newCredit = Math.max(0, currentCredit - productTotal);
+        const baseLimit = parseFloat(creditLimit || user?.creditLimit || user?.credit_limit || currentCredit || 0);
+        const newUsed = Math.max(0, baseLimit - newCredit);
+        const updatedUser = {
+          ...user,
+          available_credit: newCredit,
+          availableCredit: newCredit,
+          balance: newUsed,
+          usedBalance: newUsed,
+        };
+        setUser?.(updatedUser);
         try {
-          createdOrder = await api.createCheckout(creditPayload);
-        } catch (chkErr) {
-          if (chkErr.message && chkErr.message.includes('Cart is empty')) {
-            await Promise.all(
-              cartItems.map(item =>
-                api.addToCart({
-                  userId: user.id,
-                  productId: item.id,
-                  quantity: item.quantity,
-                  variationId: item.variation_id,
-                }).catch(() => {})
-              )
-            );
-            createdOrder = await api.createCheckout(creditPayload);
-          } else {
-            throw chkErr;
+          if (storage && typeof storage.setUser === 'function') {
+            await storage.setUser(updatedUser);
           }
+        } catch (stErr) {
+          console.warn('Storage updateUser notice:', stErr.message);
         }
         await clearCart();
-        refreshUserProfile?.(user.id);
+        refreshUserProfile?.(user.id, user.mobile || user.phone_number);
         setIsSubmitting(false);
-        navigation.replace('OrderSuccessScreen', {
-          orderId: createdOrder?.order_id || createdOrder?.id || `DH-CR-${Date.now().toString().slice(-6)}`,
-          totalAmount: grandTotal,
-          paymentMethod: isTamil
-            ? (isReseller ? 'ரீசெல்லர் கிரெடிட்' : 'டிஸ்ட்ரிபியூட்டர் கிரெடிட்')
-            : (isReseller ? 'Reseller Credit' : 'Distributor Credit'),
-          shippingAddress: fullShippingAddress,
-          itemCount: cartItems.length,
-          items: cartItems,
-        });
+
+        // Show "Order Successful!" notification / alert
+        Alert.alert(
+          isTamil ? 'ஆர்டர் வெற்றிகரமாக முடிந்தது!' : 'Order Successful!',
+          isTamil
+            ? `உங்கள் ஆர்டர் கிரெடிட் மூலம் வெற்றிகரமாக பதிவு செய்யப்பட்டது!\n\n• பொருட்கள் மொத்த தொகை: ₹${productTotal.toFixed(0)}\n• ஷிப்பிங் கட்டணம்: ₹0 (இலவசம்)\n• மீதமுள்ள கிரெடிட்: ₹${newCredit.toFixed(0)}`
+            : `Your order has been placed successfully using your credit!\n\n• Order Total (Products Only): ₹${productTotal.toFixed(0)}\n• Shipping Charges: ₹0 (FREE)\n• Remaining Credit: ₹${newCredit.toFixed(0)}`,
+          [
+            {
+              text: 'OK',
+              onPress: () => {
+                navigation.replace('OrderSuccessScreen', {
+                  orderId: createdOrder?.order_id || createdOrder?.id || `DH-CR-${Date.now().toString().slice(-6)}`,
+                  totalAmount: productTotal,
+                  paymentMethod: isTamil
+                    ? (isResellerAccount ? 'ரீசெல்லர் கிரெடிட்' : isRetailerAccount ? 'ரீடெய்லர் கிரெடிட்' : 'டிஸ்ட்ரிபியூட்டர் கிரெடிட்')
+                    : (isResellerAccount ? 'Reseller Credit' : isRetailerAccount ? 'Retailer Credit' : 'Distributor Credit'),
+                  shippingAddress: fullShippingAddress,
+                  itemCount: cartItems.length,
+                  items: cartItems,
+                  remainingCredits: newCredit,
+                });
+              },
+            },
+          ]
+        );
         return;
       } catch (err) {
+        console.warn('Credit checkout error:', err);
         Alert.alert(
-          isTamil ? 'கிரெடிட் ஆர்டர் தோல்வி' : 'Credit Order Error',
-          err.message || 'Credit deduction failed. Please contact admin.'
+          isTamil ? 'ஆர்டர் தோல்வி' : 'Order Failed',
+          err?.message || (isTamil
+            ? 'ஆர்டரை பதிவு செய்ய முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்.'
+            : 'Unable to place your credit order. Please try again.')
         );
         setIsSubmitting(false);
         return;
       }
     }
 
-    // PayGlocal Online Checkout
+    // PayGlocal Online Checkout (for regular customer/user, or free-shipping non-credit user)
     try {
       let createdOrder = null;
-      try {
-        createdOrder = await api.createCheckout(orderPayload);
-      } catch (chkErr) {
-        if (chkErr.message && chkErr.message.includes('Cart is empty')) {
-          await Promise.all(
-            cartItems.map(item =>
-              api.addToCart({
-                userId: user?.id || 64036,
-                productId: item.id,
-                quantity: item.quantity,
-                variationId: item.variation_id,
-              }).catch(() => {})
-            )
-          );
+      if (isFreeShippingAccount) {
+        createdOrder = await api.createB2BOrder({
+          customer_id: user.id,
+          product_amount: productTotal,
+          shipping_charges: 0,
+          total_amount: productTotal,
+          payment_method: paymentMethod || 'payglocal',
+          price_category: priceCategory,
+          mode_of_communication: 'Mobile App',
+          remarks: `Delivery Address: ${fullShippingAddress}`,
+          items: orderPayload.items,
+        });
+      } else {
+        try {
           createdOrder = await api.createCheckout(orderPayload);
+        } catch (chkErr) {
+          if (chkErr.message && chkErr.message.includes('Cart is empty')) {
+            await Promise.all(
+              cartItems.map(item =>
+                api.addToCart({
+                  userId: user?.id || 64036,
+                  productId: item.id,
+                  quantity: item.quantity,
+                  variationId: item.variation_id,
+                }).catch(() => {})
+              )
+            );
+            createdOrder = await api.createCheckout(orderPayload);
+          }
         }
       }
 
@@ -617,7 +718,23 @@ export const CheckoutScreen = ({ navigation }) => {
         createdOrder?.id ||
         Math.floor(100000 + Math.random() * 900000);
 
-      const payableAmount = createdOrder?.amount_to_pay || createdOrder?.total_amount || grandTotal;
+      const payableAmount = isFreeShippingAccount
+        ? productTotal
+        : parseFloat(createdOrder?.amount_to_pay || createdOrder?.total_amount || effectiveGrandTotal || 0);
+
+      if (payableAmount <= 0) {
+        await clearCart();
+        setIsSubmitting(false);
+        navigation.replace('OrderSuccessScreen', {
+          orderId: numericOrderId,
+          totalAmount: 0,
+          paymentMethod: isTamil ? 'இலவச ஆர்டர்' : 'Completed Order',
+          shippingAddress: fullShippingAddress,
+          itemCount: cartItems.length,
+          items: cartItems,
+        });
+        return;
+      }
 
       const res = await api.initiatePayGlocalPayment({
         orderId: numericOrderId,
@@ -900,15 +1017,17 @@ export const CheckoutScreen = ({ navigation }) => {
             <View style={{ flex: 1 }}>
               <View style={styles.shippingRow}>
                 <Text style={styles.shippingStateName}>
-                  {state ? `${state} ${isTamil ? 'டெலிவரி' : 'Delivery'}` : 'Delivery'}
+                  {isFreeShippingAccount
+                    ? (isTamil ? 'ரீசெல்லர் / ரீடெய்லர் டெலிவரி' : 'B2B Partner Free Delivery')
+                    : (state ? `${state} ${isTamil ? 'டெலிவரி' : 'Delivery'}` : 'Delivery')}
                 </Text>
-                <Text style={[styles.shippingCost, deliveryCharge === 0 && styles.freeShippingCost]}>
-                  {deliveryCharge === 0 ? (isTamil ? 'இலவசம் (FREE)' : 'FREE') : `₹${deliveryCharge}`}
+                <Text style={[styles.shippingCost, effectiveDeliveryCharge === 0 && styles.freeShippingCost]}>
+                  {effectiveDeliveryCharge === 0 ? (isTamil ? 'இலவசம் (FREE)' : 'FREE') : `₹${effectiveDeliveryCharge}`}
                 </Text>
               </View>
-              {deliveryInfo.isFree ? (
+              {isFreeShippingAccount || deliveryInfo.isFree ? (
                 <Text style={styles.freeNoticeText}>
-                  ✓ {isTamil ? 'இலவச டெலிவரி சலுகை கிடைத்துள்ளது!' : 'Complimentary shipping applied!'}
+                  ✓ {isTamil ? 'அனைத்து இடங்களுக்கும் இலவச டெலிவரி (கட்டணம் இல்லை)!' : 'Free shipping for all locations (No charges)!'}
                 </Text>
               ) : (
                 <Text style={styles.thresholdNoticeText}>
@@ -959,90 +1078,70 @@ export const CheckoutScreen = ({ navigation }) => {
         </View>
 
         {/* 2. Payment Section */}
-        <View style={styles.whiteCard}>
-          <View style={styles.cardHeader}>
-            <View style={styles.cardHeaderIcon}>
-              <Icon name={isDistributorOrReseller ? 'wallet' : 'shield'} size={16} color="#0D382B" />
+        {isCreditAccount ? (
+          <View style={styles.whiteCard}>
+            <View style={styles.cardHeader}>
+              <View style={styles.cardHeaderIcon}>
+                <Icon name="wallet" size={16} color="#0D382B" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.cardTitleText}>
+                  {isTamil ? '2. கிரெடிட் கணக்கு விவரங்கள்' : '2. Credit Account Details'}
+                </Text>
+                <Text style={styles.cardSubtitleText}>
+                  {isTamil
+                    ? (isResellerAccount ? 'ரீசெல்லர் கிரெடிட் மூலம் நேரடி ஆர்டர்' : isRetailerAccount ? 'ரீடெய்லர் கிரெடிட் மூலம் நேரடி ஆர்டர்' : 'டிஸ்ட்ரிபியூட்டர் கிரெடிட் மூலம் நேரடி ஆர்டர்')
+                    : (isResellerAccount ? 'Direct Reseller Credit Order' : isRetailerAccount ? 'Direct Retailer Credit Order' : 'Direct Distributor Credit Order')}
+                </Text>
+              </View>
             </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.cardTitleText}>
-                {isDistributorOrReseller
-                  ? (isTamil ? '2. கிரெடிட் பேமெண்ட் விவரங்கள்' : '2. Credit Payment Details')
-                  : (isTamil ? '2. பேமெண்ட் விவரங்கள்' : '2. Payment Method')}
-              </Text>
-              <Text style={styles.cardSubtitleText}>
-                {isDistributorOrReseller
-                  ? (isTamil ? 'டிஸ்ட்ரிபியூட்டர் / ரீசெல்லர் கிரெடிட் மூலம் நேரடி ஆர்டர்' : 'Direct order using approved credit facility')
-                  : (isTamil ? '100% பாதுகாப்பான பேமெண்ட் கேட்வே' : '100% Encrypted & Safe Payment')}
-              </Text>
-            </View>
-          </View>
 
-          {!isAddressSaved ? (
-            <View style={styles.paymentLockedCard}>
-              <Icon name="shield" size={18} color="#94A3B8" />
-              <Text style={styles.paymentLockedText}>
-                {isTamil
-                  ? '🔒 பேமெண்ட் செய்வதற்கு முன், மேலே உள்ள "முகவரியை உறுதி செய்து சேமிக்கவும்" என்பதை அழுத்தவும்.'
-                  : '🔒 Please confirm & save your delivery address above to unlock payment.'}
-              </Text>
-            </View>
-          ) : isDistributorOrReseller ? (
             <View style={styles.creditPaymentCard}>
               <View style={styles.creditPaymentHeader}>
                 <View style={styles.creditAccountBadge}>
                   <Text style={styles.creditAccountBadgeText}>
-                    {isReseller
-                      ? (isTamil ? 'ரீசெல்லர் கிரெடிட்' : 'Reseller Credit')
-                      : (isTamil ? 'டிஸ்ட்ரிபியூட்டர் கிரெடிட்' : 'Distributor Credit')}
+                    {isResellerAccount
+                      ? (isTamil ? 'ரீசெல்லர் கணக்கு' : 'Reseller Account')
+                      : isRetailerAccount
+                      ? (isTamil ? 'ரீடெய்லர் கணக்கு' : 'Retailer Account')
+                      : (isTamil ? 'டிஸ்ட்ரிபியூட்டர் கணக்கு' : 'Distributor Account')}
                   </Text>
                 </View>
-                <View style={[styles.statusPill, creditsEnabled ? styles.statusPillActive : styles.statusPillDisabled]}>
-                  <Text style={[styles.statusPillText, creditsEnabled ? styles.statusPillTextActive : styles.statusPillTextDisabled]}>
-                    {creditsEnabled
-                      ? (isTamil ? '✓ அனுமதிக்கப்பட்டது' : '✓ Credit Active')
-                      : (isTamil ? '✕ முடக்கப்பட்டது' : '✕ Disabled')}
+                <View style={[styles.statusPill, styles.statusPillActive]}>
+                  <Text style={[styles.statusPillText, styles.statusPillTextActive]}>
+                    {isTamil ? '✓ கிரெடிட் வசதி உள்ளது' : '✓ Credit Active'}
                   </Text>
                 </View>
               </View>
 
               <View style={styles.creditPaymentGrid}>
                 <View style={styles.creditPaymentItem}>
-                  <Text style={styles.creditPaymentItemLabel}>{isTamil ? 'கிரெடிட் வரம்பு' : 'Credit Limit'}</Text>
-                  <Text style={styles.creditPaymentItemVal}>₹{(user?.creditLimit || 0).toFixed(0)}</Text>
+                  <Text style={styles.creditPaymentItemLabel}>{isTamil ? 'அனுமதிக்கப்பட்ட வரம்பு' : 'Credit Limit'}</Text>
+                  <Text style={styles.creditPaymentItemVal}>₹{(creditLimit || user?.creditLimit || availableCredit || 0).toFixed(0)}</Text>
                 </View>
                 <View style={styles.creditPaymentDivider} />
                 <View style={styles.creditPaymentItem}>
                   <Text style={styles.creditPaymentItemLabel}>{isTamil ? 'கிடைக்கக்கூடிய இருப்பு' : 'Available Credit'}</Text>
-                  <Text style={[styles.creditPaymentItemVal, { color: availableCredit >= grandTotal ? '#1B4D3E' : '#DC2626' }]}>
+                  <Text style={[styles.creditPaymentItemVal, { color: availableCredit >= effectiveGrandTotal ? '#1B4D3E' : '#DC2626' }]}>
                     ₹{availableCredit.toFixed(0)}
                   </Text>
                 </View>
                 <View style={styles.creditPaymentDivider} />
                 <View style={styles.creditPaymentItem}>
                   <Text style={styles.creditPaymentItemLabel}>{isTamil ? 'ஆர்டருக்குப் பின்' : 'Remaining After'}</Text>
-                  <Text style={[styles.creditPaymentItemVal, { color: (availableCredit - grandTotal) >= 0 ? '#1B4D3E' : '#DC2626' }]}>
-                    ₹{Math.max(0, availableCredit - grandTotal).toFixed(0)}
+                  <Text style={[styles.creditPaymentItemVal, { color: (availableCredit - effectiveGrandTotal) >= 0 ? '#1B4D3E' : '#DC2626' }]}>
+                    ₹{Math.max(0, availableCredit - effectiveGrandTotal).toFixed(0)}
                   </Text>
                 </View>
               </View>
 
-              {!creditsEnabled ? (
+              {availableCredit < effectiveGrandTotal ? (
                 <View style={styles.creditWarningCard}>
                   <Icon name="alert-circle" size={16} color="#DC2626" />
                   <Text style={styles.creditWarningCardText}>
                     {isTamil
-                      ? '⚠️ உங்கள் கணக்கில் கிரெடிட் வசதி செயல்படுத்தப்படவில்லை. ஆர்டர் செய்ய நிர்வாகியைத் தொடர்பு கொள்ளவும்.'
-                      : '⚠️ Credit payment is disabled. Please contact admin to enable.'}
-                  </Text>
-                </View>
-              ) : availableCredit < grandTotal ? (
-                <View style={styles.creditWarningCard}>
-                  <Icon name="alert-circle" size={16} color="#DC2626" />
-                  <Text style={styles.creditWarningCardText}>
-                    {isTamil
-                      ? `⚠️ போதிய கிரெடிட் இருப்பு இல்லை. தேவை: ₹${grandTotal.toFixed(0)}, இருப்பு: ₹${availableCredit.toFixed(0)}. குறைவான பொருட்களைத் தேர்ந்தெடுக்கவும்.`
-                      : `⚠️ Insufficient credit. Required: ₹${grandTotal.toFixed(0)}, Available: ₹${availableCredit.toFixed(0)}.`}
+                      ? `⚠️ போதிய கிரெடிட் வரம்பு இல்லை. தேவை: ₹${effectiveGrandTotal.toFixed(0)}, அனுமதிக்கப்பட்ட கிரெடிட் லிமிட்: ₹${availableCredit.toFixed(0)}.`
+                      : `⚠️ You are not available for your credit. Required: ₹${effectiveGrandTotal.toFixed(0)}, Available Credit Limit: ₹${availableCredit.toFixed(0)}.`}
                   </Text>
                 </View>
               ) : (
@@ -1050,39 +1149,66 @@ export const CheckoutScreen = ({ navigation }) => {
                   <Icon name="checkmark-circle" size={16} color="#1B4D3E" />
                   <Text style={styles.creditSuccessCardText}>
                     {isTamil
-                      ? '✓ போதுமான கிரெடிட் உள்ளது. இந்த ஆர்டர் உங்கள் கிரெடிட் இருப்பிலிருந்து கழிக்கப்பட்டு உடனடியாக உறுதி செய்யப்படும்.'
-                      : '✓ Sufficient credit available. Order will be placed directly using your credit.'}
+                      ? '✓ போதுமான கிரெடிட் உள்ளது. "ஆர்டரை உறுதி செய்க" என்பதை அழுத்தியதும் உங்கள் கிரெடிட்டிலிருந்து கழிக்கப்பட்டு உடனடியாக ஆர்டர் உறுதி செய்யப்படும்.'
+                      : '✓ Sufficient credit available. Tap "Confirm Order" to place order directly using your credit.'}
                   </Text>
                 </View>
               )}
             </View>
-          ) : (
-            <TouchableOpacity
-              style={[styles.payOptionCard, paymentMethod === 'payglocal' && styles.payOptionCardActive]}
-              onPress={() => setPaymentMethod('payglocal')}
-              activeOpacity={0.85}
-            >
-              <View style={styles.radioOuter}>
-                {paymentMethod === 'payglocal' ? <View style={styles.radioInner} /> : null}
+          </View>
+        ) : (
+          <View style={styles.whiteCard}>
+            <View style={styles.cardHeader}>
+              <View style={styles.cardHeaderIcon}>
+                <Icon name="shield" size={16} color="#0D382B" />
               </View>
               <View style={{ flex: 1 }}>
-                <View style={styles.payOptionTitleRow}>
-                  <Text style={styles.payOptionTitle}>
-                    {isTamil ? 'PayGlocal ஆன்லைன் பேமெண்ட்' : 'PayGlocal Secure Gateway'}
-                  </Text>
-                  <View style={styles.verifiedBadge}>
-                    <Text style={styles.verifiedBadgeText}>VERIFIED</Text>
-                  </View>
-                </View>
-                <Text style={styles.payOptionDesc}>
-                  {isTamil
-                    ? 'UPI (GPay, PhonePe, Paytm), கிரெடிட் / டெபிட் கார்டுகள், நெட்பேங்கிங்'
-                    : 'UPI (GPay, PhonePe, Paytm), Credit/Debit Cards, NetBanking'}
+                <Text style={styles.cardTitleText}>
+                  {isTamil ? '2. பேமெண்ட் விவரங்கள்' : '2. Payment Method'}
+                </Text>
+                <Text style={styles.cardSubtitleText}>
+                  {isTamil ? '100% பாதுகாப்பான பேமெண்ட் கேட்வே' : '100% Encrypted & Safe Payment'}
                 </Text>
               </View>
-            </TouchableOpacity>
-          )}
-        </View>
+            </View>
+
+            {!isAddressSaved ? (
+              <View style={styles.paymentLockedCard}>
+                <Icon name="shield" size={18} color="#94A3B8" />
+                <Text style={styles.paymentLockedText}>
+                  {isTamil
+                    ? '🔒 பேமெண்ட் செய்வதற்கு முன், மேலே உள்ள "முகவரியை உறுதி செய்து சேமிக்கவும்" என்பதை அழுத்தவும்.'
+                    : '🔒 Please confirm & save your delivery address above to unlock payment.'}
+                </Text>
+              </View>
+            ) : (
+              <TouchableOpacity
+                style={[styles.payOptionCard, paymentMethod === 'payglocal' && styles.payOptionCardActive]}
+                onPress={() => setPaymentMethod('payglocal')}
+                activeOpacity={0.85}
+              >
+                <View style={styles.radioOuter}>
+                  {paymentMethod === 'payglocal' ? <View style={styles.radioInner} /> : null}
+                </View>
+                <View style={{ flex: 1 }}>
+                  <View style={styles.payOptionTitleRow}>
+                    <Text style={styles.payOptionTitle}>
+                      {isTamil ? 'PayGlocal ஆன்லைன் பேமெண்ட்' : 'PayGlocal Secure Gateway'}
+                    </Text>
+                    <View style={styles.verifiedBadge}>
+                      <Text style={styles.verifiedBadgeText}>VERIFIED</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.payOptionDesc}>
+                    {isTamil
+                      ? 'UPI (GPay, PhonePe, Paytm), கிரெடிட் / டெபிட் கார்டுகள், நெட்பேங்கிங்'
+                      : 'UPI (GPay, PhonePe, Paytm), Credit/Debit Cards, NetBanking'}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+            )}
+          </View>
+        )}
 
         {/* 3. Order Summary Card */}
         <View style={styles.whiteCard}>
@@ -1101,8 +1227,8 @@ export const CheckoutScreen = ({ navigation }) => {
             <Text style={styles.summaryLabel}>
               {isTamil ? `டெலிவரி (${state || 'இந்தியா'})` : `Shipping (${state || 'India'})`}
             </Text>
-            <Text style={[styles.summaryValue, deliveryCharge === 0 && styles.freeShippingCost]}>
-              {deliveryCharge === 0 ? (isTamil ? 'இலவசம் (FREE)' : 'FREE') : `₹${deliveryCharge}`}
+            <Text style={[styles.summaryValue, effectiveDeliveryCharge === 0 && styles.freeShippingCost]}>
+              {effectiveDeliveryCharge === 0 ? (isTamil ? 'இலவசம் (FREE)' : 'FREE') : `₹${effectiveDeliveryCharge}`}
             </Text>
           </View>
 
@@ -1122,7 +1248,7 @@ export const CheckoutScreen = ({ navigation }) => {
                 {isTamil ? 'அனைத்து வரிகளும் அடங்கும்' : 'Inclusive of all taxes'}
               </Text>
             </View>
-            <Text style={styles.totalAmount}>₹{grandTotal.toFixed(0)}</Text>
+            <Text style={styles.totalAmount}>₹{effectiveGrandTotal.toFixed(0)}</Text>
           </View>
         </View>
       </ScrollView>
@@ -1138,15 +1264,15 @@ export const CheckoutScreen = ({ navigation }) => {
       >
         <View style={styles.bottomBarTotalBox}>
           <Text style={styles.bottomBarTotalLabel}>{isTamil ? 'மொத்தம்' : 'Total'}</Text>
-          <Text style={styles.bottomBarTotalValue}>₹{grandTotal.toFixed(0)}</Text>
+          <Text style={styles.bottomBarTotalValue}>₹{effectiveGrandTotal.toFixed(0)}</Text>
         </View>
 
         <TouchableOpacity
           style={[
             styles.payButton,
-            (isSubmitting || (isAddressSaved && isDistributorOrReseller && (!creditsEnabled || availableCredit < grandTotal))) && styles.btnDisabled,
+            (isSubmitting || (isCreditAccount && availableCredit < effectiveGrandTotal)) && styles.btnDisabled,
           ]}
-          onPress={!isAddressSaved ? handleConfirmAndSaveAddress : handlePlaceOrder}
+          onPress={isCreditAccount ? handlePlaceOrder : (!isAddressSaved ? handleConfirmAndSaveAddress : handlePlaceOrder)}
           disabled={isSubmitting}
           activeOpacity={0.88}
         >
@@ -1154,19 +1280,13 @@ export const CheckoutScreen = ({ navigation }) => {
             <ActivityIndicator color="#FFFFFF" size="small" />
           ) : (
             <Text style={styles.payButtonText}>
-              {!isAddressSaved
-                ? isTamil
-                  ? 'முகவரி சேமித்து தொடரவும் ›'
-                  : 'Save Address to Pay ›'
-                : isDistributorOrReseller
-                ? !creditsEnabled
-                  ? (isTamil ? 'கிரெடிட் முடக்கப்பட்டுள்ளது' : 'Credit Disabled')
-                  : availableCredit < grandTotal
-                  ? (isTamil ? 'போதிய கிரெடிட் இல்லை' : 'Insufficient Credit')
-                  : (isTamil ? `கிரெடிட் மூலம் ஆர்டர் செய் (₹${grandTotal.toFixed(0)}) ›` : `Place Order via Credit (₹${grandTotal.toFixed(0)}) ›`)
-                : isTamil
-                ? `செலுத்துக ₹${grandTotal.toFixed(0)} ›`
-                : `Pay ₹${grandTotal.toFixed(0)} ›`}
+              {isCreditAccount
+                ? availableCredit < effectiveGrandTotal
+                  ? (isTamil ? 'போதிய கிரெடிட் இல்லை (Unavailable)' : 'You are not available for your credit')
+                  : (isTamil ? 'ஆர்டரை உறுதி செய்க (Confirm Order) ›' : 'Confirm Order ›')
+                : !isAddressSaved
+                ? (isTamil ? 'முகவரி சேமித்து தொடரவும் ›' : 'Save Address to Pay ›')
+                : (isTamil ? `செலுத்துக ₹${effectiveGrandTotal.toFixed(0)} ›` : `Pay ₹${effectiveGrandTotal.toFixed(0)} ›`)}
             </Text>
           )}
         </TouchableOpacity>
@@ -1263,7 +1383,7 @@ export const CheckoutScreen = ({ navigation }) => {
               </View>
               <View style={styles.paymentModalRow}>
                 <Text style={styles.modalInfoLabel}>Total Payable</Text>
-                <Text style={styles.modalInfoAmount}>₹{grandTotal.toFixed(0)}</Text>
+                <Text style={styles.modalInfoAmount}>₹{effectiveGrandTotal.toFixed(0)}</Text>
               </View>
               <View style={styles.paymentModalRow}>
                 <Text style={styles.modalInfoLabel}>Gateway Status</Text>

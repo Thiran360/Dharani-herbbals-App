@@ -23,6 +23,7 @@ import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
 import { formatProductSize } from '../../utils/formatters';
 import { getLocalizedProductName } from '../../utils/localization';
+import { getPricingDetails } from '../../utils/pricing';
 import { getOptimizedImageSource } from '../../utils/imageOptimizer';
 import storage from '../../services/storage';
 
@@ -88,6 +89,8 @@ export const CartScreen = ({ navigation }) => {
     isDistributorOrReseller,
     creditsEnabled,
     availableCredit,
+    creditLimit,
+    usedBalance,
     refreshUserProfile,
   } = useAuth();
   const { isTamil, t, language } = useLanguage();
@@ -100,8 +103,8 @@ export const CartScreen = ({ navigation }) => {
         setCachedProducts(prods);
       }
     });
-    if (isAuthenticated && !isGuest && user?.id) {
-      refreshUserProfile?.(user.id);
+    if (isAuthenticated && !isGuest && (user?.id || user?.mobile)) {
+      refreshUserProfile?.(user.id, user.mobile || user.phone_number);
     }
   }, []);
 
@@ -127,22 +130,12 @@ export const CartScreen = ({ navigation }) => {
 
     // Role-Based Validation for Distributor & Reseller
     if (isDistributorOrReseller) {
-      if (!creditsEnabled) {
-        Alert.alert(
-          isTamil ? 'கிரெடிட் வசதி முடக்கப்பட்டுள்ளது' : 'Credit Facility Disabled',
-          isTamil
-            ? 'உங்கள் கணக்கில் கிரெடிட் கட்டண வசதி செயல்படுத்தப்படவில்லை. ஆர்டர் செய்ய தர்ணி ஹெர்பல்ஸ் நிர்வாகியைத் தொடர்பு கொள்ளவும்.'
-            : 'Credit payment is disabled for your distributor/reseller account. Please contact admin.'
-        );
-        return;
-      }
-
       if (subtotal > availableCredit) {
         Alert.alert(
-          isTamil ? 'கிரெடிட் வரம்பு தாண்டியது' : 'Credit Limit Exceeded',
+          isTamil ? 'போதிய கிரெடிட் வரம்பு இல்லை' : 'You are not available for your credit',
           isTamil
-            ? `கார்ட் தொகை (₹${subtotal.toFixed(0)}) உங்கள் அனுமதிக்கப்பட்ட கிரெடிட் வரம்பை (₹${availableCredit.toFixed(0)}) விட அதிகமாக உள்ளது!\n\nதயவுசெய்து கார்ட்டில் எண்ணிக்கையைக் குறைக்கவும் அல்லது நிர்வாகியிடம் கிரெடிட் வரம்பை அதிகரிக்கவும்.`
-            : `Your cart total (₹${subtotal.toFixed(0)}) exceeds your available credit limit (₹${availableCredit.toFixed(0)}).\n\nPlease reduce cart quantity or contact admin.`
+            ? `கார்ட் தொகை (₹${subtotal.toFixed(0)}) உங்கள் கிரெடிட் லிமிட்டை (₹${availableCredit.toFixed(0)}) விட அதிகமாக உள்ளது!\n\nதயவுசெய்து கார்ட்டில் எண்ணிக்கையைக் குறைக்கவும் அல்லது கிரெடிட் லிமிட்டை அதிகரிக்கவும்.`
+            : `You are not available for your credit!\n\nYour cart total (₹${subtotal.toFixed(0)}) exceeds your available credit limit (₹${availableCredit.toFixed(0)}).\n\nPlease reduce cart items or contact admin.`
         );
         return;
       }
@@ -175,11 +168,21 @@ export const CartScreen = ({ navigation }) => {
           {(() => {
             const formattedSize = formatProductSize(item);
             const variantText = item.variation_name || formattedSize;
-            return variantText ? (
-              <View style={styles.variantBadge}>
-                <Text style={styles.itemVariant}>{variantText}</Text>
+            const pricing = getPricingDetails(item, user, language);
+            return (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginVertical: 3 }}>
+                {variantText ? (
+                  <View style={styles.variantBadge}>
+                    <Text style={styles.itemVariant}>{variantText}</Text>
+                  </View>
+                ) : null}
+                {pricing.roleLabel ? (
+                  <View style={styles.rolePriceBadge}>
+                    <Text style={styles.rolePriceBadgeText}>★ {pricing.roleLabel}</Text>
+                  </View>
+                ) : null}
               </View>
-            ) : null;
+            );
           })()}
 
           <View style={styles.itemBottomRow}>
@@ -276,8 +279,10 @@ export const CartScreen = ({ navigation }) => {
                 <View style={styles.creditHeaderRow}>
                   <View style={styles.creditBadge}>
                     <Text style={styles.creditBadgeText}>
-                      {user?.userType === 'reseller' || user?.role === 'reseller'
+                      {String(user?.role || user?.userType || user?.customer_type || '').toLowerCase().includes('reseller')
                         ? (isTamil ? 'ரீசெல்லர் கணக்கு' : 'Reseller Account')
+                        : String(user?.role || user?.userType || user?.customer_type || '').toLowerCase().includes('retailer')
+                        ? (isTamil ? 'ரீடெய்லர் கணக்கு' : 'Retailer Account')
                         : (isTamil ? 'டிஸ்ட்ரிபியூட்டர் கணக்கு' : 'Distributor Account')}
                     </Text>
                   </View>
@@ -293,7 +298,7 @@ export const CartScreen = ({ navigation }) => {
                 <View style={styles.creditDetailsGrid}>
                   <View style={styles.creditItem}>
                     <Text style={styles.creditLabel}>{isTamil ? 'அனுமதிக்கப்பட்ட வரம்பு' : 'Credit Limit'}</Text>
-                    <Text style={styles.creditValue}>₹{(user?.creditLimit || 0).toFixed(0)}</Text>
+                    <Text style={styles.creditValue}>₹{(creditLimit || user?.creditLimit || 0).toFixed(0)}</Text>
                   </View>
                   <View style={styles.creditDivider} />
                   <View style={styles.creditItem}>
@@ -305,7 +310,7 @@ export const CartScreen = ({ navigation }) => {
                   <View style={styles.creditDivider} />
                   <View style={styles.creditItem}>
                     <Text style={styles.creditLabel}>{isTamil ? 'பயன்படுத்திய தொகை' : 'Used Balance'}</Text>
-                    <Text style={styles.creditValue}>₹{(user?.balance || 0).toFixed(0)}</Text>
+                    <Text style={styles.creditValue}>₹{(usedBalance ?? Math.max(0, (creditLimit || user?.creditLimit || 0) - availableCredit)).toFixed(0)}</Text>
                   </View>
                 </View>
 
@@ -361,7 +366,9 @@ export const CartScreen = ({ navigation }) => {
               <View>
                 <Text style={styles.totalLabel}>{t('total')}</Text>
                 <Text style={styles.totalSubtext}>
-                  {isTamil ? 'டெலிவரி கட்டணம் செக்-அவுட்டில் கணக்கிடப்படும்' : 'Shipping calculated at Checkout'}
+                  {isDistributorOrReseller
+                    ? (isTamil ? 'இலவச டெலிவரி (ஷிப்பிங் கட்டணம் இல்லை)' : 'Free Delivery (No shipping charges)')
+                    : (isTamil ? 'டெலிவரி கட்டணம் செக்-அவுட்டில் கணக்கிடப்படும்' : 'Shipping calculated at Checkout')}
                 </Text>
               </View>
               <Text style={styles.totalVal}>₹{subtotal.toFixed(0)}</Text>
@@ -704,6 +711,21 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     color: '#5A6E62',
     fontWeight: '600',
+  },
+  rolePriceBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#ECFDF5',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADIUS.xs,
+    marginTop: 3,
+    borderWidth: 0.8,
+    borderColor: '#10B981',
+  },
+  rolePriceBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#065F46',
   },
   itemBottomRow: {
     flexDirection: 'row',

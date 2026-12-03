@@ -27,6 +27,7 @@ import { useWishlist } from '../../context/WishlistContext';
 import { useLanguage } from '../../context/LanguageContext';
 import { useAuth } from '../../context/AuthContext';
 import { formatProductSize, isArppuShampoo, isAloeVeraShampoo, isKadalaiMittai } from '../../utils/formatters';
+import { getPricingDetails } from '../../utils/pricing';
 import { getLocalizedProductName } from '../../utils/localization';
 import { getOptimizedImageSource, getProductThumbnail } from '../../utils/imageOptimizer';
 
@@ -47,30 +48,13 @@ const ProductCardComponent = ({ product, style, width }) => {
   const cartItem = cartItems.find(item => item.id === product.id);
   const quantityInCart = cartItem ? cartItem.quantity : 0;
 
-  // Price formatting & Offer rules
-  const isArppu = isArppuShampoo(product);
-  const isAloeVera = isAloeVeraShampoo(product);
-
-  let price = typeof product.price === 'string'
-    ? parseFloat(product.price.replace(/[^\d.]/g, ''))
-    : parseFloat(product.price) || 0;
-
-  let mrp = typeof product.mrp === 'string'
-    ? parseFloat(product.mrp.replace(/[^\d.]/g, ''))
-    : typeof product.originalPrice === 'string'
-    ? parseFloat(product.originalPrice.replace(/[^\d.]/g, ''))
-    : parseFloat(product.mrp || product.originalPrice) || 0;
-
-  // Arppu Shampoo & Aloe Vera Shampoo: Sell at ₹65 only
-  if (isArppu || isAloeVera) {
-    price = 65;
-    mrp = 65;
-  }
-
-  const hasDiscount = mrp > price;
-  const discountPercent = hasDiscount
-    ? Math.round(((mrp - price) / mrp) * 100)
-    : 0;
+  // Centralized Role-Based Pricing (Reseller, Retailer, Distributor, Customer)
+  const pricing = getPricingDetails(product, user, language);
+  const price = pricing.price;
+  const mrp = pricing.mrp;
+  const hasDiscount = pricing.hasDiscount;
+  const discountPercent = pricing.discountPercent;
+  const roleLabel = pricing.roleLabel;
 
   // Format weight with 'G' (no 'GM'), exclude Kadalai Mittai
   const formattedSize = isKadalaiMittai(product) ? '' : formatProductSize(product);
@@ -80,7 +64,8 @@ const ProductCardComponent = ({ product, style, width }) => {
   };
 
   const handleAddToCart = () => {
-    addToCart(product, 1);
+    // Pass product with role-based price so cart reflects exact B2B rate immediately
+    addToCart({ ...product, price }, 1);
   };
 
   const handleSharePress = async () => {
@@ -160,6 +145,7 @@ const ProductCardComponent = ({ product, style, width }) => {
               source={imageSource}
               style={styles.image}
               resizeMode="contain"
+              fadeDuration={0}
               defaultSource={require('../../assets/logo.png')}
               onError={() => setImageError(true)}
             />
@@ -230,6 +216,13 @@ const ProductCardComponent = ({ product, style, width }) => {
                 ) : null}
               </View>
             </View>
+
+            {/* B2B / Reseller Price Badge */}
+            {roleLabel ? (
+              <View style={styles.rolePriceBadge}>
+                <Text style={styles.rolePriceBadgeText}>★ {roleLabel}</Text>
+              </View>
+            ) : null}
           </View>
         </TouchableOpacity>
 
@@ -488,6 +481,21 @@ const styles = StyleSheet.create({
     color: '#9CA3AF',
     textDecorationLine: 'line-through',
     marginLeft: 3,
+  },
+  rolePriceBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#ECFDF5',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    marginTop: 4,
+    borderWidth: 0.8,
+    borderColor: '#10B981',
+  },
+  rolePriceBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: '#065F46',
   },
   addBtn: {
     width: '100%',

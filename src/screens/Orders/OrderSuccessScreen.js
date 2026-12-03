@@ -61,9 +61,11 @@ export const OrderSuccessScreen = ({ route, navigation }) => {
           <View style={styles.detailRow}>
             <Text style={styles.label}>{isTamil ? 'பணம் செலுத்திய முறை' : 'Payment Method'}</Text>
             <Text style={styles.value}>
-              {paymentMethod === 'cod'
+              {typeof paymentMethod === 'string' && (paymentMethod.includes('Credit') || paymentMethod.includes('கிரெடிட்'))
+                ? paymentMethod
+                : paymentMethod === 'cod'
                 ? (isTamil ? 'பொருளைப் பெற்றதும் பணம் (COD)' : 'Cash on Delivery (COD)')
-                : (isTamil ? 'ஆன்லைன் பேமெண்ட்' : 'Online Payment')}
+                : (isTamil ? 'ஆன்லைன் பேமெண்ட் (PayGlocal)' : 'Online Payment (PayGlocal)')}
             </Text>
           </View>
 

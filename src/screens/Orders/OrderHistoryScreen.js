@@ -32,14 +32,18 @@ export const OrderHistoryScreen = ({ navigation }) => {
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const fetchOrders = async () => {
-    if (!user?.id) {
+    if (!user?.id && !user?.mobile && !user?.phone_number) {
       setIsLoading(false);
       setIsRefreshing(false);
       return;
     }
 
     try {
-      const data = await api.getUserOrders(user.id, user.role || 'customer');
+      const data = await api.getUserOrders(
+        user?.id,
+        user?.role || user?.userType || 'customer',
+        user?.mobile || user?.phone_number
+      );
       if (Array.isArray(data)) {
         setOrders(data);
       }
@@ -121,7 +125,7 @@ export const OrderHistoryScreen = ({ navigation }) => {
 
           <TouchableOpacity
             style={styles.trackBtn}
-            onPress={() => navigation.navigate('OrderTrackingScreen', { orderId })}
+            onPress={() => navigation.navigate('OrderTrackingScreen', { orderId, order: item })}
             activeOpacity={0.85}
           >
             <Icon name="truck" size={13} color="#FFFFFF" />

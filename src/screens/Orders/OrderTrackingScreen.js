@@ -53,24 +53,36 @@ const getTrackingSteps = (t, isTamil) => [
 ];
 
 export const OrderTrackingScreen = ({ route }) => {
-  const { orderId = 'DH-Live' } = route?.params || {};
+  const { orderId = 'DH-Live', order = null } = route?.params || {};
   const { isTamil, t } = useLanguage();
   const trackingSteps = getTrackingSteps(t, isTamil);
   const [currentStep, setCurrentStep] = useState(2); // Order packed
-  const [trackingData, setTrackingData] = useState(null);
+  const [trackingData, setTrackingData] = useState(order);
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
-    if (orderId) {
+    if (order) {
+      setTrackingData(order);
+      const s = String(order.status || '').toLowerCase();
+      if (s === 'delivered') setCurrentStep(5);
+      else if (s === 'shipped' || s === 'dispatched') setCurrentStep(3);
+      else if (s.includes('out') || s === 'out_for_delivery') setCurrentStep(4);
+      else if (s === 'packed' || s === 'processing') setCurrentStep(2);
+      else setCurrentStep(1);
+    }
+
+    if (orderId && orderId !== 'DH-Live') {
       setIsLoading(true);
       api.getOrderTracking(orderId)
         .then(res => {
           if (res) {
-            setTrackingData(res);
-            if (res.status === 'delivered') setCurrentStep(5);
-            else if (res.status === 'shipped') setCurrentStep(3);
-            else if (res.status === 'out_for_delivery') setCurrentStep(4);
-            else setCurrentStep(2);
+            setTrackingData(prev => ({ ...prev, ...res }));
+            const s = String(res.status || order?.status || '').toLowerCase();
+            if (s === 'delivered') setCurrentStep(5);
+            else if (s === 'shipped' || s === 'dispatched') setCurrentStep(3);
+            else if (s.includes('out') || s === 'out_for_delivery') setCurrentStep(4);
+            else if (s === 'packed' || s === 'processing') setCurrentStep(2);
+            else setCurrentStep(1);
           }
         })
         .catch(e => {
@@ -80,7 +92,7 @@ export const OrderTrackingScreen = ({ route }) => {
           setIsLoading(false);
         });
     }
-  }, [orderId]);
+  }, [orderId, order]);
 
   const handleSupportWhatsApp = () => {
     Linking.openURL(

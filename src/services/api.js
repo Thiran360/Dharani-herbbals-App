@@ -141,14 +141,45 @@ export const api = {
   // PRODUCTS
   async getProducts() {
     try {
-      const data = await request('/products/');
-      if (Array.isArray(data) && data.length > 0) {
-        const cleaned = data.map(sanitizeProduct);
-        // Cache products locally
-        await storage.setCachedProducts(cleaned);
-        return cleaned;
+      // Parallel fetch standard products + B2B rate cards (reseller_price, retailer_price, distributor_price)
+      const [stdRes, adminRes] = await Promise.allSettled([
+        request('/products/'),
+        request('/products/?role=admin'),
+      ]);
+
+      let baseList = [];
+      if (stdRes.status === 'fulfilled' && Array.isArray(stdRes.value) && stdRes.value.length > 0) {
+        baseList = stdRes.value;
+      } else if (adminRes.status === 'fulfilled' && Array.isArray(adminRes.value) && adminRes.value.length > 0) {
+        baseList = adminRes.value;
       }
-      return data;
+
+      if (baseList.length > 0) {
+        const adminMap = new Map();
+        if (adminRes.status === 'fulfilled' && Array.isArray(adminRes.value)) {
+          adminRes.value.forEach(item => {
+            if (item && item.id) adminMap.set(item.id, item);
+          });
+        }
+
+        const merged = baseList.map(item => {
+          const adm = adminMap.get(item.id);
+          const enriched = {
+            ...item,
+            reseller_price: adm?.reseller_price ?? item.reseller_price ?? 0,
+            retailer_price: adm?.retailer_price ?? item.retailer_price ?? 0,
+            distributor_price: adm?.distributor_price ?? item.distributor_price ?? 0,
+            customer_price: adm?.customer_price ?? item.customer_price ?? item.price,
+            store_price: adm?.store_price ?? item.store_price,
+            purchase_price: adm?.purchase_price ?? item.purchase_price,
+          };
+          return sanitizeProduct(enriched);
+        });
+
+        await storage.setCachedProducts(merged);
+        return merged;
+      }
+      return baseList;
     } catch (error) {
       console.log('api.getProducts fallback to cache:', error.message);
       const cached = await storage.getCachedProducts();
@@ -206,7 +237,27 @@ export const api = {
   async getMostLoved() {
     try {
       const data = await request('/most-loved/');
-      if (Array.isArray(data)) return data.map(sanitizeProduct);
+      if (Array.isArray(data)) {
+        // Enrich most loved products with cached rate cards (reseller_price, retailer_price, distributor_price)
+        let cachedMap = new Map();
+        try {
+          const cached = await storage.getCachedProducts();
+          if (Array.isArray(cached) && cached.length > 0) {
+            cached.forEach(p => { if (p?.id) cachedMap.set(p.id, p); });
+          }
+        } catch {}
+
+        return data.map(item => {
+          const match = cachedMap.get(item.id);
+          return sanitizeProduct({
+            ...item,
+            reseller_price: match?.reseller_price ?? item.reseller_price ?? 0,
+            retailer_price: match?.retailer_price ?? item.retailer_price ?? 0,
+            distributor_price: match?.distributor_price ?? item.distributor_price ?? 0,
+            customer_price: match?.customer_price ?? item.customer_price ?? item.price,
+          });
+        });
+      }
       return [];
     } catch (error) {
       console.log('api.getMostLoved error:', error.message);
@@ -248,13 +299,24 @@ export const api = {
 
   async getProductVariations(productId) {
     try {
-      const vars = await request(`/products/${productId}/variations/`);
+      let vars = [];
+      try {
+        vars = await request(`/products/${productId}/variations/?role=admin`);
+      } catch (e) {
+        vars = await request(`/products/${productId}/variations/`);
+      }
+      if (!Array.isArray(vars) || vars.length === 0) {
+        vars = await request(`/products/${productId}/variations/`);
+      }
       if (Array.isArray(vars)) {
         return vars.map(v => {
           if (productId === 1250 || isAloeVeraShampoo(v) || isArppuShampoo(v)) {
             v.price = 65;
             v.mrp = 65;
             v.customer_price = 65;
+            v.reseller_price = 65;
+            v.retailer_price = 65;
+            v.distributor_price = 65;
           }
           return v;
         });
@@ -333,8 +395,62 @@ export const api = {
     }
   },
 
-  async getCustomer(userId) {
-    return await request(`/customers/${userId}/`);
+  async getCustomer(userId, mobile = null) {
+    if (userId) {
+      try {
+        const res = await request(`/customers/${userId}/`);
+        if (res && (res.id || res.name)) {
+          return res;
+        }
+      } catch (e) {
+        // Django crm_customer_detail returns 404 for non-customer roles (retailers, resellers, distributors, staff)
+      }
+    }
+
+    // Fallback to /admin/staff/ to fetch B2B user profile, role, credit limits and balances
+    try {
+      const staffList = await request('/admin/staff/');
+      if (Array.isArray(staffList)) {
+        const cleanMobile = mobile ? String(mobile).replace(/\D/g, '').slice(-10) : '';
+        const found = staffList.find(s => 
+          (userId && String(s.id) === String(userId)) ||
+          (cleanMobile && s.mobile && String(s.mobile).replace(/\D/g, '').endsWith(cleanMobile))
+        );
+        if (found) {
+          const lim = parseFloat(found.credit_limit || 0) || 0;
+          const rawAvVal = found.available_credit ?? found.availableCredit;
+          const rawBal = parseFloat(found.balance ?? 0) || 0;
+          const hasExplicitAv = rawAvVal !== undefined && rawAvVal !== null && rawAvVal !== '';
+          const parsedAv = hasExplicitAv ? parseFloat(rawAvVal) : NaN;
+          const effectiveCredit = !Number.isNaN(parsedAv)
+            ? Math.max(0, parsedAv)
+            : Math.max(0, lim - rawBal);
+          const usedBal = Math.max(0, lim - effectiveCredit);
+
+          return {
+            id: found.id,
+            name: found.fullname || found.name || 'Dharani Member',
+            phone: found.mobile,
+            mobile: found.mobile,
+            email: found.email,
+            userType: found.role || 'retailer',
+            role: found.role || 'retailer',
+            is_reseller: String(found.role || '').toLowerCase().includes('reseller'),
+            is_retailer: String(found.role || '').toLowerCase().includes('retailer'),
+            is_distributor: String(found.role || '').toLowerCase().includes('distributor'),
+            creditPaymentEnabled: found.credit_payment ?? (lim > 0),
+            creditLimit: lim,
+            balance: usedBal,
+            available_credit: effectiveCredit,
+            availableCredit: effectiveCredit,
+          };
+        }
+      }
+    } catch (staffErr) {
+      console.log('admin/staff profile fallback error:', staffErr.message);
+    }
+
+    return null;
   },
 
   async updateCustomer(userId, { name, email }) {
@@ -375,6 +491,13 @@ export const api = {
 
   async deleteCartItem(cartItemId) {
     return await request(`/cart/${cartItemId}/`, {
+      method: 'DELETE',
+    });
+  },
+
+  async clearCart(userId) {
+    if (!userId) return null;
+    return await request(`/cart/clear/${userId}/`, {
       method: 'DELETE',
     });
   },
@@ -436,6 +559,13 @@ export const api = {
     });
   },
 
+  async createB2BOrder(orderPayload) {
+    return await request('/orders/', {
+      method: 'POST',
+      body: JSON.stringify(orderPayload),
+    });
+  },
+
   // PAYGLOCAL PAYMENT GATEWAY (Connected to Django /herbal/payglocal/)
   async initiatePayGlocalPayment(orderData) {
     const { default: payglocalService } = await import('./payglocalService');
@@ -454,14 +584,56 @@ export const api = {
   },
 
 
-  async getUserOrders(userId, role = 'customer') {
+  async getUserOrders(userId, role = 'customer', mobile = '') {
     try {
-      const res = await request(`/orders/?user_id=${userId}&role=${role}`);
-      if (Array.isArray(res)) return res;
-      if (res && Array.isArray(res.orders)) return res.orders;
-      if (res && Array.isArray(res.results)) return res.results;
-      return [];
-    } catch {
+      let orders = [];
+
+      // 1. Fetch orders by user_id
+      try {
+        const userRes = await request(`/orders/?user_id=${userId}&role=${role}`);
+        const userList = Array.isArray(userRes)
+          ? userRes
+          : (userRes?.data || userRes?.orders || userRes?.results || []);
+
+        if (Array.isArray(userList) && userList.length > 0) {
+          orders = userList;
+        }
+      } catch (err) {
+        console.log('orders by user_id notice:', err.message);
+      }
+
+      // 2. Fetch full recent orders and match by mobile or user_id (covers CRM, web and B2B orders)
+      const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10);
+      try {
+        const allRes = await request('/orders/?page_size=300');
+        const allList = Array.isArray(allRes)
+          ? allRes
+          : (allRes?.data || allRes?.orders || allRes?.results || []);
+
+        if (Array.isArray(allList) && allList.length > 0) {
+          const matched = allList.filter(o => {
+            if (!o) return false;
+            const oMobile = String(o.mobile || o.phone || o.shipping_phone || '').replace(/\D/g, '').slice(-10);
+            const oUserId = String(o.user_id || o.user || o.customer_id || '');
+            const isUserMatch = userId && oUserId && String(oUserId) === String(userId);
+            const isMobileMatch = cleanMobile && oMobile && oMobile === cleanMobile;
+            return isUserMatch || isMobileMatch;
+          });
+
+          const orderMap = new Map();
+          orders.forEach(o => { if (o && o.id) orderMap.set(o.id, o); });
+          matched.forEach(o => { if (o && o.id) orderMap.set(o.id, o); });
+          orders = Array.from(orderMap.values());
+        }
+      } catch (err) {
+        console.log('all orders notice:', err.message);
+      }
+
+      // Sort newest first
+      orders.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+      return orders;
+    } catch (e) {
+      console.warn('getUserOrders error:', e.message);
       return [];
     }
   },
@@ -471,7 +643,16 @@ export const api = {
   },
 
   async getOrderTracking(orderId) {
-    return await request(`/tracking/${orderId}/`);
+    try {
+      const res = await request(`/tracking/${orderId}/`);
+      if (res && res.status !== 'error') return res;
+      // Fallback: check my-orders
+      const orderRes = await request(`/my-orders/${orderId}/`).catch(() => null);
+      if (orderRes) return orderRes;
+      return res;
+    } catch {
+      return null;
+    }
   },
 
   async submitReview(reviewData) {

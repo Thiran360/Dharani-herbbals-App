@@ -9,11 +9,12 @@ import storage from '../services/storage';
 import api from '../services/api';
 import { useAuth } from './AuthContext';
 import { SHIPPING_RULES } from '../constants/config';
+import { getEffectivePrice } from '../utils/pricing';
 
 const CartContext = createContext();
 
 export const CartProvider = ({ children }) => {
-  const { user } = useAuth();
+  const { user, isCreditAccount, isDistributorOrReseller, isReseller, isRetailer, isDistributor } = useAuth();
   const [cartItems, setCartItems] = useState([]);
   const [selectedState, setSelectedState] = useState('Tamil Nadu');
   const [selectedAddressId, setSelectedAddressId] = useState(null);
@@ -86,7 +87,7 @@ export const CartProvider = ({ children }) => {
     if (user && !user.isGuest && user.id) {
       syncRemoteCart();
     }
-  }, [user, selectedState, selectedAddressId]);
+  }, [user?.id, user?.isGuest]);
 
   const loadLocalCart = async () => {
     try {
@@ -136,18 +137,28 @@ export const CartProvider = ({ children }) => {
             matchedProd?.thumbnail ||
             matchedProd?.product_image ||
             '';
-          return {
+          const basePrice = parseFloat(item.price) || (matchedProd ? parseFloat(matchedProd.price) : 0);
+          const enrichedItem = {
             id: prodId,
             cartItemId: item.id || item.cartItemId,
             name: item.product_name || item.name || matchedProd?.name || '',
             tamil_name: item.tamil_name || matchedProd?.tamil_name || '',
             image: prodImage,
-            price: parseFloat(item.price) || (matchedProd ? parseFloat(matchedProd.price) : 0),
+            price: basePrice,
             quantity: item.quantity || 1,
             variation_id: item.variation_id || null,
             variation_name: item.variation_name || '',
+            reseller_price: item.reseller_price ?? matchedProd?.reseller_price ?? 0,
+            retailer_price: item.retailer_price ?? matchedProd?.retailer_price ?? 0,
+            distributor_price: item.distributor_price ?? matchedProd?.distributor_price ?? 0,
+            customer_price: item.customer_price ?? matchedProd?.customer_price ?? basePrice,
             gst_percentage: parseFloat(item.gst_percentage) || 5,
           };
+          const rolePrice = getEffectivePrice(enrichedItem, user);
+          if (rolePrice > 0) {
+            enrichedItem.price = rolePrice;
+          }
+          return enrichedItem;
         });
         setCartItems(formatted);
         await storage.setCart(formatted);
@@ -159,49 +170,37 @@ export const CartProvider = ({ children }) => {
     }
   };
 
-  // Add product to cart
-  const addToCart = async (product, quantity = 1, variation = null) => {
-    const numericPrice = typeof product.price === 'string'
-      ? parseFloat(product.price.replace(/[^\d.]/g, ''))
-      : parseFloat(product.price) || 0;
-
-    // 1. Distributor / Reseller Credit Rule Validation
-    const roleOrType = String(user?.userType || user?.role || user?.user_type || '').toLowerCase();
-    const isDistributorOrReseller = roleOrType === 'distributor' || roleOrType === 'reseller' || user?.is_distributor === true || user?.is_reseller === true;
-
-    if (isDistributorOrReseller) {
-      const creditEnabled = Boolean(
-        user?.creditPaymentEnabled === true ||
-        user?.credit_enabled === true ||
-        user?.credits_enabled === true
-      );
-      const availableCredit = parseFloat(
-        user?.available_credit ??
-        user?.availableCredit ??
-        user?.creditLimit ??
-        user?.credit_balance ??
-        0
-      );
-
-      if (!creditEnabled) {
-        Alert.alert(
-          'கிரெடிட் வசதி முடக்கப்பட்டுள்ளது',
-          'உங்கள் கணக்கில் கிரெடிட் கட்டண வசதி செயல்படுத்தப்படவில்லை. ஆர்டர் செய்ய தர்ணி ஹெர்பல்ஸ் நிர்வாகியைத் தொடர்பு கொள்ளவும்.\n\n(Credit facility is disabled for your distributor/reseller account. Please contact admin.)'
-        );
-        return { success: false, reason: 'CREDIT_DISABLED' };
-      }
-
-      const currentTotal = cartItems.reduce((sum, item) => sum + (parseFloat(item.price) || 0) * (item.quantity || 1), 0);
-      const projectedTotal = currentTotal + (numericPrice * quantity);
-
-      if (projectedTotal > availableCredit) {
-        Alert.alert(
-          'கிரெடிட் வரம்பு தாண்டியது (Credit Limit Exceeded)',
-          `கார்ட் தொகை உங்கள் அனுமதிக்கப்பட்ட கிரெடிட் வரம்பை விட அதிகமாக உள்ளது!\n\n• அனுமதிக்கப்பட்ட கிரெடிட்: ₹${availableCredit.toFixed(0)}\n• தற்போதைய கார்ட் தொகை: ₹${currentTotal.toFixed(0)}\n• புதிய தேவை: ₹${projectedTotal.toFixed(0)}\n\nதயவுசெய்து குறைவான எண்ணிக்கையைச் சேர்க்கவும் அல்லது நிர்வாகியிடம் கிரெடிட் வரம்பை அதிகரிக்கவும்.`
-        );
-        return { success: false, reason: 'EXCEEDS_CREDIT' };
-      }
+  // When user session changes (e.g. logs in as reseller or retailer), dynamically update cart items to their role price
+  useEffect(() => {
+    if (cartItems.length > 0 && user) {
+      setCartItems(prev => {
+        let changed = false;
+        const updated = prev.map(item => {
+          const expectedPrice = getEffectivePrice(item, user);
+          if (expectedPrice > 0 && Math.abs(expectedPrice - item.price) > 0.01) {
+            changed = true;
+            return { ...item, price: expectedPrice };
+          }
+          return item;
+        });
+        if (changed) {
+          storage.setCart(updated);
+          return updated;
+        }
+        return prev;
+      });
     }
+  }, [user]);
+
+  // Add product to cart with automatic role pricing
+  const addToCart = async (product, quantity = 1, variation = null) => {
+    const itemForPricing = variation ? { ...product, ...variation } : product;
+    const rolePrice = getEffectivePrice(itemForPricing, user);
+    const numericPrice = rolePrice > 0 ? rolePrice : (
+      typeof product.price === 'string'
+        ? parseFloat(product.price.replace(/[^\d.]/g, ''))
+        : parseFloat(product.price) || 0
+    );
 
     const numericMrp = typeof product.mrp === 'string'
       ? parseFloat(product.mrp.replace(/[^\d.]/g, ''))
@@ -231,7 +230,7 @@ export const CartProvider = ({ children }) => {
       if (existingIdx > -1) {
         updated = prev.map((item, idx) =>
           idx === existingIdx
-            ? { ...item, quantity: item.quantity + quantity }
+            ? { ...item, quantity: item.quantity + quantity, price: numericPrice }
             : item
         );
       } else {
@@ -245,6 +244,10 @@ export const CartProvider = ({ children }) => {
           quantity: quantity,
           variation_id: variationId,
           variation_name: variationName,
+          reseller_price: variation?.reseller_price ?? product.reseller_price ?? 0,
+          retailer_price: variation?.retailer_price ?? product.retailer_price ?? 0,
+          distributor_price: variation?.distributor_price ?? product.distributor_price ?? 0,
+          customer_price: variation?.customer_price ?? product.customer_price ?? numericPrice,
           gst_percentage: parseFloat(product.gst_percentage) || 5,
         };
         updated = [...prev, newItem];
@@ -276,48 +279,6 @@ export const CartProvider = ({ children }) => {
   const updateQuantity = async (productId, delta, variationId = null) => {
     let targetCartItemId = null;
     let newQty = 1;
-
-    // Distributor / Reseller Credit Rule on quantity increment
-    if (delta > 0) {
-      const roleOrType = String(user?.userType || user?.role || user?.user_type || '').toLowerCase();
-      const isDistributorOrReseller = roleOrType === 'distributor' || roleOrType === 'reseller' || user?.is_distributor === true || user?.is_reseller === true;
-
-      if (isDistributorOrReseller) {
-        const creditEnabled = Boolean(
-          user?.creditPaymentEnabled === true ||
-          user?.credit_enabled === true ||
-          user?.credits_enabled === true
-        );
-        const availableCredit = parseFloat(
-          user?.available_credit ??
-          user?.availableCredit ??
-          user?.creditLimit ??
-          user?.credit_balance ??
-          0
-        );
-
-        if (!creditEnabled) {
-          Alert.alert(
-            'கிரெடிட் வசதி முடக்கப்பட்டுள்ளது',
-            'உங்கள் கணக்கில் கிரெடிட் வசதி செயல்படுத்தப்படவில்லை. தயவுசெய்து நிர்வாகியைத் தொடர்பு கொள்ளவும்.'
-          );
-          return;
-        }
-
-        const currentTotal = cartItems.reduce((sum, item) => sum + (parseFloat(item.price) || 0) * (item.quantity || 1), 0);
-        const targetItem = cartItems.find(item => item.id === productId && (!variationId || item.variation_id === variationId));
-        const itemPrice = targetItem ? (parseFloat(targetItem.price) || 0) : 0;
-        const projectedTotal = currentTotal + (itemPrice * delta);
-
-        if (projectedTotal > availableCredit) {
-          Alert.alert(
-            'கிரெடிட் வரம்பு தாண்டியது',
-            `அளவை அதிகரித்தால் மொத்த கார்ட் தொகை உங்கள் அனுமதிக்கப்பட்ட கிரெடிட் வரம்பை (₹${availableCredit.toFixed(0)}) விட அதிகமாகும்.`
-          );
-          return;
-        }
-      }
-    }
 
     setCartItems(prev => {
       const updated = prev
@@ -377,13 +338,42 @@ export const CartProvider = ({ children }) => {
     await storage.setCart([]);
   };
 
+  // Check if user is B2B / Reseller / Retailer / Distributor / Staff / Credit Account
+  const roleStr = String(
+    user?.role || user?.userType || user?.user_type || user?.customer_type || user?.category || user?.account_type || ''
+  ).toLowerCase();
+  const isB2BUser = Boolean(
+    isCreditAccount ||
+    isDistributorOrReseller ||
+    isReseller ||
+    isRetailer ||
+    isDistributor ||
+    (user && (
+      roleStr.includes('reseller') ||
+      roleStr.includes('retailer') ||
+      roleStr.includes('distributor') ||
+      roleStr.includes('staff') ||
+      roleStr.includes('b2b') ||
+      roleStr.includes('wholesale') ||
+      roleStr.includes('dealer') ||
+      user.is_reseller === true ||
+      user.is_retailer === true ||
+      user.is_distributor === true ||
+      user.is_b2b === true ||
+      user.creditPaymentEnabled === true ||
+      parseFloat(user.creditLimit || user.credit_limit || 0) > 0 ||
+      parseFloat(user.availableCredit || user.available_credit || 0) > 0
+    ))
+  );
+
   // Pricing & Delivery Calculations
   const subtotal = useMemo(() => {
     return cartItems.reduce((acc, item) => acc + item.price * item.quantity, 0);
   }, [cartItems]);
 
   const deliveryInfo = useMemo(() => {
-    if (subtotal === 0) {
+    // For Resellers, Retailers, Distributors & Credit Accounts: Delivery is 100% FREE for all locations!
+    if (subtotal === 0 || isB2BUser) {
       return { charge: 0, isFree: true, threshold: 0, remaining: 0, minOrder: 0, stateName: selectedState || 'Tamil Nadu' };
     }
 
@@ -454,10 +444,10 @@ export const CartProvider = ({ children }) => {
       minOrder: 0,
       stateName: selectedState,
     };
-  }, [subtotal, selectedState, shippingRates]);
+  }, [subtotal, selectedState, shippingRates, isB2BUser]);
 
-  const deliveryCharge = deliveryInfo.charge;
-  const grandTotal = subtotal + deliveryCharge;
+  const deliveryCharge = isB2BUser ? 0 : deliveryInfo.charge;
+  const grandTotal = isB2BUser ? subtotal : (subtotal + deliveryCharge);
   const totalItemCount = cartItems.reduce((acc, item) => acc + item.quantity, 0);
 
   return (

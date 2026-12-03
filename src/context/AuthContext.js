@@ -10,6 +10,46 @@ import api from '../services/api';
 
 const AuthContext = createContext();
 
+export const computeCreditFields = (src, fallbackUser = null) => {
+  const lim =
+    parseFloat(
+      src?.creditLimit ??
+      src?.credit_limit ??
+      fallbackUser?.creditLimit ??
+      fallbackUser?.credit_limit ??
+      0
+    ) || 0;
+  const rawBal =
+    parseFloat(
+      src?.balance ??
+      src?.usedBalance ??
+      fallbackUser?.balance ??
+      fallbackUser?.usedBalance ??
+      0
+    ) || 0;
+  const rawAvVal =
+    src?.available_credit ??
+    src?.availableCredit ??
+    fallbackUser?.available_credit ??
+    fallbackUser?.availableCredit;
+  const hasExplicitAv =
+    rawAvVal !== undefined && rawAvVal !== null && rawAvVal !== '';
+  const parsedAv = hasExplicitAv ? parseFloat(rawAvVal) : NaN;
+  const effectiveCredit = !Number.isNaN(parsedAv)
+    ? Math.max(0, parsedAv)
+    : Math.max(0, lim - rawBal);
+  const effectiveLimit = lim > 0 ? lim : effectiveCredit;
+  const usedBalance = Math.max(0, effectiveLimit - effectiveCredit);
+  const hasCredit = Boolean(
+    src?.creditPaymentEnabled ??
+    src?.credit_payment_enabled ??
+    src?.credit_payment ??
+    fallbackUser?.creditPaymentEnabled ??
+    (effectiveLimit > 0 || effectiveCredit > 0)
+  );
+  return { effectiveCredit, effectiveLimit, usedBalance, hasCredit };
+};
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(null);
@@ -38,7 +78,7 @@ export const AuthProvider = ({ children }) => {
               setUser(cleanUser);
               setToken(storedToken);
               // Fetch latest customer credits & role silently
-              refreshUserProfile(cleanUser.id).catch(() => {});
+              refreshUserProfile(cleanUser.id, cleanUser.mobile || cleanUser.phone_number).catch(() => {});
             } else {
               console.log('Session invalid on backend. Requiring fresh login.');
               await logout();
@@ -63,28 +103,37 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const refreshUserProfile = async (targetUserId = null) => {
+  const refreshUserProfile = async (targetUserId = null, targetMobile = null) => {
     const uid = targetUserId || user?.id;
-    if (!uid || user?.isGuest) return null;
+    const mob = targetMobile || user?.mobile || user?.phone_number;
+    if (!uid && !mob) return null;
+    if (user?.isGuest) return null;
 
     try {
-      const cust = await api.getCustomer(uid);
+      const cust = await api.getCustomer(uid, mob);
       if (cust && (cust.id || cust.name)) {
-        const userType = cust.userType || cust.role || cust.user_type || user?.userType || user?.role || 'customer';
+        const userType = cust.userType || cust.role || cust.user_type || cust.customer_type || cust.category || cust.type || cust.account_type || user?.userType || user?.role || user?.customer_type || 'customer';
+        const { effectiveCredit, effectiveLimit, usedBalance, hasCredit } = computeCreditFields(cust, user);
+
         const updated = {
           ...(user || {}),
           ...cust,
           id: cust.id || uid,
           name: cust.name || user?.name || 'Dharani Customer',
-          mobile: cust.phone || cust.mobile || user?.mobile,
-          phone_number: cust.phone || cust.mobile || user?.phone_number,
+          mobile: cust.phone || cust.mobile || user?.mobile || mob,
+          phone_number: cust.phone || cust.mobile || user?.phone_number || mob,
           email: cust.email || user?.email,
           userType: userType,
           role: userType,
-          creditPaymentEnabled: Boolean(cust.creditPaymentEnabled ?? cust.credit_payment_enabled ?? false),
-          creditLimit: parseFloat(cust.creditLimit ?? cust.credit_limit ?? 0),
-          balance: parseFloat(cust.balance ?? 0),
-          available_credit: parseFloat(cust.available_credit ?? cust.availableCredit ?? cust.creditLimit ?? 0),
+          is_reseller: !!(cust.is_reseller || user?.is_reseller || String(userType).toLowerCase().includes('reseller')),
+          is_retailer: !!(cust.is_retailer || user?.is_retailer || String(userType).toLowerCase().includes('retailer')),
+          is_distributor: !!(cust.is_distributor || user?.is_distributor || String(userType).toLowerCase().includes('distributor')),
+          creditPaymentEnabled: hasCredit,
+          creditLimit: effectiveLimit,
+          balance: usedBalance,
+          usedBalance: usedBalance,
+          available_credit: effectiveCredit,
+          availableCredit: effectiveCredit,
         };
         setUser(updated);
         await storage.setUser(updated);
@@ -117,8 +166,11 @@ export const AuthProvider = ({ children }) => {
 
     if (res.user && typeof res.user === 'object') {
       const u = Array.isArray(res.user) ? res.user[0] : res.user;
-      const userType = u.userType || u.user_type || u.role || 'customer';
+      const userType = u.userType || u.user_type || u.role || u.customer_type || u.category || u.type || u.account_type || res.role || res.user_type || res.customer_type || 'customer';
+      const { effectiveCredit, effectiveLimit, usedBalance, hasCredit } = computeCreditFields(u);
+
       cleanUser = {
+        ...u,
         id: u.id || res.user_id || pendingUserId,
         name: u.name || 'Dharani Customer',
         mobile: u.mobile || u.phone_number || res.mobile || mobile,
@@ -126,16 +178,24 @@ export const AuthProvider = ({ children }) => {
         email: u.email || null,
         userType: userType,
         role: userType,
-        creditPaymentEnabled: Boolean(u.creditPaymentEnabled ?? u.credit_payment_enabled ?? false),
-        creditLimit: parseFloat(u.creditLimit ?? u.credit_limit ?? 0),
-        balance: parseFloat(u.balance ?? 0),
-        available_credit: parseFloat(u.available_credit ?? u.availableCredit ?? u.creditLimit ?? 0),
+        is_reseller: !!(u.is_reseller || String(userType).toLowerCase().includes('reseller')),
+        is_retailer: !!(u.is_retailer || String(userType).toLowerCase().includes('retailer')),
+        is_distributor: !!(u.is_distributor || String(userType).toLowerCase().includes('distributor')),
+        creditPaymentEnabled: hasCredit,
+        creditLimit: effectiveLimit,
+        balance: usedBalance,
+        usedBalance: usedBalance,
+        available_credit: effectiveCredit,
+        availableCredit: effectiveCredit,
         is_store_member: !!u.is_store_member,
       };
       authToken = res.token || res.access || null;
     } else if (res.id || res.user_id) {
-      const userType = res.userType || res.role || res.user_type || 'customer';
+      const userType = res.userType || res.role || res.user_type || res.customer_type || res.category || res.type || res.account_type || 'customer';
+      const { effectiveCredit, effectiveLimit, usedBalance, hasCredit } = computeCreditFields(res);
+
       cleanUser = {
+        ...res,
         id: res.id || res.user_id,
         mobile: res.mobile || mobile,
         phone_number: res.mobile || mobile,
@@ -143,16 +203,24 @@ export const AuthProvider = ({ children }) => {
         email: res.email || null,
         userType: userType,
         role: userType,
-        creditPaymentEnabled: Boolean(res.creditPaymentEnabled ?? res.credit_payment_enabled ?? false),
-        creditLimit: parseFloat(res.creditLimit ?? res.credit_limit ?? 0),
-        balance: parseFloat(res.balance ?? 0),
-        available_credit: parseFloat(res.available_credit ?? res.availableCredit ?? res.creditLimit ?? 0),
+        is_reseller: !!(res.is_reseller || String(userType).toLowerCase().includes('reseller')),
+        is_retailer: !!(res.is_retailer || String(userType).toLowerCase().includes('retailer')),
+        is_distributor: !!(res.is_distributor || String(userType).toLowerCase().includes('distributor')),
+        creditPaymentEnabled: hasCredit,
+        creditLimit: effectiveLimit,
+        balance: usedBalance,
+        usedBalance: usedBalance,
+        available_credit: effectiveCredit,
+        availableCredit: effectiveCredit,
       };
       authToken = res.token || null;
     } else if (res.data) {
       const u = res.data.user || res.data;
-      const userType = u.userType || u.user_type || u.role || 'customer';
+      const userType = u.userType || u.user_type || u.role || u.customer_type || u.category || u.type || u.account_type || res.data.role || res.data.user_type || 'customer';
+      const { effectiveCredit, effectiveLimit, usedBalance, hasCredit } = computeCreditFields(u);
+
       cleanUser = {
+        ...u,
         id: u.id || res.user_id || pendingUserId,
         mobile: u.mobile || u.phone_number || mobile,
         phone_number: u.mobile || u.phone_number || mobile,
@@ -160,10 +228,15 @@ export const AuthProvider = ({ children }) => {
         email: u.email || null,
         userType: userType,
         role: userType,
-        creditPaymentEnabled: Boolean(u.creditPaymentEnabled ?? u.credit_payment_enabled ?? false),
-        creditLimit: parseFloat(u.creditLimit ?? u.credit_limit ?? 0),
-        balance: parseFloat(u.balance ?? 0),
-        available_credit: parseFloat(u.available_credit ?? u.availableCredit ?? u.creditLimit ?? 0),
+        is_reseller: !!(u.is_reseller || String(userType).toLowerCase().includes('reseller')),
+        is_retailer: !!(u.is_retailer || String(userType).toLowerCase().includes('retailer')),
+        is_distributor: !!(u.is_distributor || String(userType).toLowerCase().includes('distributor')),
+        creditPaymentEnabled: hasCredit,
+        creditLimit: effectiveLimit,
+        balance: usedBalance,
+        usedBalance: usedBalance,
+        available_credit: effectiveCredit,
+        availableCredit: effectiveCredit,
       };
       authToken = res.data.token || null;
     }
@@ -181,8 +254,8 @@ export const AuthProvider = ({ children }) => {
     await storage.setUser(cleanUser);
     if (authToken) await storage.setToken(authToken);
 
-    // Refresh live profile details from /customers/{id}/
-    refreshUserProfile(cleanUser.id).catch(() => {});
+    // Refresh live profile details from /customers/{id}/ or /admin/staff/
+    refreshUserProfile(cleanUser.id, cleanUser.mobile || cleanUser.phone_number || mobile).catch(() => {});
 
     return res;
   };
@@ -229,12 +302,41 @@ export const AuthProvider = ({ children }) => {
     await storage.setAddresses([]);
   };
 
-  const userTypeStr = String(user?.userType || user?.role || user?.user_type || '').toLowerCase();
-  const isDistributor = userTypeStr === 'distributor' || user?.is_distributor === true;
-  const isReseller = userTypeStr === 'reseller' || user?.is_reseller === true;
-  const isDistributorOrReseller = isDistributor || isReseller;
-  const creditsEnabled = Boolean(user?.creditPaymentEnabled === true || user?.credit_enabled === true);
-  const availableCredit = parseFloat(user?.available_credit ?? user?.availableCredit ?? user?.creditLimit ?? 0);
+  const userTypeStr = String(
+    user?.userType ||
+    user?.role ||
+    user?.user_type ||
+    user?.customer_type ||
+    user?.type ||
+    user?.category ||
+    user?.account_type ||
+    user?.group ||
+    ''
+  ).toLowerCase().trim();
+
+  const isDistributor = userTypeStr === 'distributor' || userTypeStr.includes('distributor') || user?.is_distributor === true;
+  const isReseller = userTypeStr === 'reseller' || userTypeStr.includes('reseller') || user?.is_reseller === true;
+  const isRetailer = userTypeStr === 'retailer' || userTypeStr.includes('retailer') || user?.is_retailer === true;
+  const isB2B = userTypeStr.includes('b2b') || userTypeStr.includes('wholesale') || userTypeStr.includes('dealer') || user?.is_b2b === true;
+
+  const {
+    effectiveCredit: availableCredit,
+    effectiveLimit: creditLimit,
+    usedBalance,
+  } = computeCreditFields(user);
+  const hasCreditFacility = Boolean(
+    creditLimit > 0 ||
+    availableCredit > 0 ||
+    user?.creditPaymentEnabled === true ||
+    user?.credit_enabled === true ||
+    user?.credits_enabled === true
+  );
+
+  // STRICT B2B CREDIT ACCOUNT: Reseller, Retailer, Distributor, B2B, or Credit Facility enabled
+  // Standard customers have none of these and pay via PayGlocal gateway
+  const isCreditAccount = isReseller || isRetailer || isDistributor || isB2B || hasCreditFacility;
+  const isDistributorOrReseller = isCreditAccount;
+  const creditsEnabled = isCreditAccount ? true : Boolean(user?.creditPaymentEnabled === true || user?.credit_enabled === true);
 
   return (
     <AuthContext.Provider
@@ -246,15 +348,20 @@ export const AuthProvider = ({ children }) => {
         isGuest: !!user?.isGuest,
         isDistributor,
         isReseller,
+        isRetailer,
+        isCreditAccount,
         isDistributorOrReseller,
         creditsEnabled,
         availableCredit,
+        creditLimit,
+        usedBalance,
         refreshUserProfile,
         loginWithMobile,
         verifyOtp,
         guestLogin,
         updateProfile,
         logout,
+        setUser,
       }}
     >
       {children}
