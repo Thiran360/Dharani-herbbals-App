@@ -7,4 +7,20 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
-# Add any project specific keep options here:
+# Preserve line numbers and source file names for Play Console crash deobfuscation
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# Keep custom React Native native modules and @ReactMethod bindings
+-keep class com.dharani.** { *; }
+-keepclassmembers class * extends com.facebook.react.bridge.BaseJavaModule {
+    *;
+}
+-keepclassmembers class * extends com.facebook.react.bridge.ReactContextBaseJavaModule {
+    *;
+}
+-keep class * implements com.facebook.react.ReactPackage { *; }
+
+# Keep Google Play Services SMS Retriever / User Consent APIs
+-keep class com.google.android.gms.auth.api.phone.** { *; }
+-dontwarn com.google.android.gms.**
