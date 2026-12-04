@@ -93,7 +93,13 @@ export const CartProvider = ({ children }) => {
     try {
       const items = await storage.getCart();
       if (Array.isArray(items)) {
-        setCartItems(items);
+        const repriced = user
+          ? items.map(item => {
+              const expectedPrice = getEffectivePrice(item, user);
+              return expectedPrice > 0 ? { ...item, price: expectedPrice } : item;
+            })
+          : items;
+        setCartItems(repriced);
       }
     } catch (e) {
       console.error('Error loading local cart:', e);
@@ -119,7 +125,10 @@ export const CartProvider = ({ children }) => {
       }
 
       if (items.length > 0) {
-        const cachedProducts = (await storage.getCachedProducts()) || [];
+        let cachedProducts = (await storage.getCachedProducts()) || [];
+        if (cachedProducts.length === 0) {
+          cachedProducts = (await api.getProducts().catch(() => [])) || [];
+        }
         const formatted = items.map(item => {
           const prodId = item.product_id || item.id;
           const matchedProd = cachedProducts.find(p => String(p.id) === String(prodId));
@@ -194,7 +203,16 @@ export const CartProvider = ({ children }) => {
 
   // Add product to cart with automatic role pricing
   const addToCart = async (product, quantity = 1, variation = null) => {
-    const itemForPricing = variation ? { ...product, ...variation } : product;
+    const itemForPricing = variation
+      ? {
+          ...product,
+          ...variation,
+          reseller_price: parseFloat(variation.reseller_price) > 0 ? variation.reseller_price : product.reseller_price,
+          retailer_price: parseFloat(variation.retailer_price) > 0 ? variation.retailer_price : product.retailer_price,
+          distributor_price: parseFloat(variation.distributor_price) > 0 ? variation.distributor_price : product.distributor_price,
+          customer_price: parseFloat(variation.customer_price) > 0 ? variation.customer_price : (variation.price ?? product.customer_price),
+        }
+      : product;
     const rolePrice = getEffectivePrice(itemForPricing, user);
     const numericPrice = rolePrice > 0 ? rolePrice : (
       typeof product.price === 'string'
@@ -230,7 +248,15 @@ export const CartProvider = ({ children }) => {
       if (existingIdx > -1) {
         updated = prev.map((item, idx) =>
           idx === existingIdx
-            ? { ...item, quantity: item.quantity + quantity, price: numericPrice }
+            ? {
+                ...item,
+                quantity: item.quantity + quantity,
+                price: numericPrice,
+                reseller_price: itemForPricing.reseller_price ?? item.reseller_price ?? 0,
+                retailer_price: itemForPricing.retailer_price ?? item.retailer_price ?? 0,
+                distributor_price: itemForPricing.distributor_price ?? item.distributor_price ?? 0,
+                customer_price: itemForPricing.customer_price ?? item.customer_price ?? numericPrice,
+              }
             : item
         );
       } else {
@@ -244,10 +270,10 @@ export const CartProvider = ({ children }) => {
           quantity: quantity,
           variation_id: variationId,
           variation_name: variationName,
-          reseller_price: variation?.reseller_price ?? product.reseller_price ?? 0,
-          retailer_price: variation?.retailer_price ?? product.retailer_price ?? 0,
-          distributor_price: variation?.distributor_price ?? product.distributor_price ?? 0,
-          customer_price: variation?.customer_price ?? product.customer_price ?? numericPrice,
+          reseller_price: itemForPricing.reseller_price ?? 0,
+          retailer_price: itemForPricing.retailer_price ?? 0,
+          distributor_price: itemForPricing.distributor_price ?? 0,
+          customer_price: itemForPricing.customer_price ?? numericPrice,
           gst_percentage: parseFloat(product.gst_percentage) || 5,
         };
         updated = [...prev, newItem];

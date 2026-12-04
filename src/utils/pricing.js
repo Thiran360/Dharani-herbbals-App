@@ -54,15 +54,13 @@ export const getUserRoleInfo = (user) => {
 export const getEffectivePrice = (item, user) => {
   if (!item) return 0;
 
-  // Shampoo pricing rule: Arppu & Aloe Vera are fixed at ₹65
-  if (isArppuShampoo(item) || isAloeVeraShampoo(item)) {
-    return 65;
-  }
-
   const { isReseller, isRetailer, isDistributor } = getUserRoleInfo(user);
+  const isFixedCustomerShampoo = isArppuShampoo(item) || isAloeVeraShampoo(item);
 
   const rawMrp = parseFloat(String(item.mrp || item.originalPrice || item.price || 0).replace(/[^\d.]/g, '')) || 0;
-  const customerPrice = parseFloat(String(item.customer_price || item.price || rawMrp).replace(/[^\d.]/g, '')) || 0;
+  const customerPrice = isFixedCustomerShampoo
+    ? 65
+    : (parseFloat(String(item.customer_price || item.price || rawMrp).replace(/[^\d.]/g, '')) || 0);
   const resellerPrice = parseFloat(String(item.reseller_price || 0).replace(/[^\d.]/g, '')) || 0;
   const retailerPrice = parseFloat(String(item.retailer_price || 0).replace(/[^\d.]/g, '')) || 0;
   const distributorPrice = parseFloat(String(item.distributor_price || 0).replace(/[^\d.]/g, '')) || 0;
@@ -86,7 +84,10 @@ export const getEffectivePrice = (item, user) => {
     return customerPrice > 0 ? customerPrice : rawMrp;
   }
 
-  // Regular customer or guest
+  // Regular customer or guest (Arppu & Aloe Vera Shampoo fixed at ₹65 for customers)
+  if (isFixedCustomerShampoo) {
+    return 65;
+  }
   return customerPrice > 0 ? customerPrice : (parseFloat(String(item.price || 0).replace(/[^\d.]/g, '')) || rawMrp);
 };
 

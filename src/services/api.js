@@ -314,9 +314,6 @@ export const api = {
             v.price = 65;
             v.mrp = 65;
             v.customer_price = 65;
-            v.reseller_price = 65;
-            v.retailer_price = 65;
-            v.distributor_price = 65;
           }
           return v;
         });

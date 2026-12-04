@@ -124,6 +124,23 @@ describe('B2B (Reseller & Retailer) Shipping, Total & Credit Logic', () => {
     expect(getEffectivePrice(product, { role: 'customer' })).toBe(55);
   });
 
+  test('getEffectivePrice gives Reseller/Retailer B2B price on Arappu/Aloe Vera Shampoo while Customer pays 65', () => {
+    const arappuShampoo = {
+      id: 1246,
+      name: '250 Ml Ramcare ARAPPU SHAMPOO(RC)',
+      price: 65,
+      customer_price: 65,
+      reseller_price: 49,
+      retailer_price: 49,
+      distributor_price: 44,
+    };
+
+    expect(getEffectivePrice(arappuShampoo, { role: 'reseller' })).toBe(49);
+    expect(getEffectivePrice(arappuShampoo, { role: 'retailer' })).toBe(49);
+    expect(getEffectivePrice(arappuShampoo, { role: 'distributor' })).toBe(44);
+    expect(getEffectivePrice(arappuShampoo, { role: 'customer' })).toBe(65);
+  });
+
   test('CartContext charges ZERO shipping for Reseller & Retailer across any state and keeps grandTotal === subtotal', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
